@@ -279,11 +279,12 @@
     </div>
   </div>
   <div class="warnbox" style="margin-top:10px">
-    哈希校验的「自动回报」依赖一个独立脚本，<b>不随扩展打包</b>。请在
-    <a href="https://github.com/morangsu/mirror-fastlane/releases/latest" target="_blank" rel="noopener">release 页</a>
-    的 <code>hooks/</code> 目录自行下载并阅读源码后再使用。
-    该脚本会把任务文件里的哈希回源 <code>api.github.com</code> 复核一次（只读 GET，可用 <code>-NoNet</code> 关闭），
-    目的是不让磁盘上可被改写的任务文件成为唯一依据。<b>请自行审查其安全性与可靠性</b>。
+    哈希校验的「自动回报」依赖一个独立脚本，<b>不随扩展打包</b>。Gopeed 2.0 推荐在仓库根目录运行
+    <code>powershell -File tools\check-gopeed.ps1 -Install</code>，部署到
+    <code>%LOCALAPPDATA%\MirrorFastlane</code> 后，在 Gopeed「脚本执行」里挂载 <code>gopeed-hook.ps1</code>；
+    也可从仓库 <code>hooks/</code> 目录自行取用并阅读源码。
+    脚本会把任务文件里的哈希回源 <code>api.github.com</code> 复核一次（只读 GET，可用 <code>-NoNet</code> 关闭），
+    不让磁盘上可被改写的任务文件成为唯一依据。<b>请自行审查其安全性与可靠性</b>。
   </div>
 
   <h2 data-i18n="secDiag">诊断</h2>

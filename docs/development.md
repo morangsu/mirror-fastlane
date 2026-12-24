@@ -46,7 +46,7 @@ npx --yes web-ext lint --source-dir dist/firefox   # Firefox 上架前静态检�
 来源合成 / 回源边界 / 脚本完整性自检 / 非 GitHub 下载不打扰
 ```
 
-`test/probe-*.mjs` 是浏览器能力的一次性探测脚本（下载协议兼容性、IDM 是否劫持、扩展能否写文件），会往真实下载目录写测试文件，不属于常规测试，别在无关环境运行。
+`test/probe-*.mjs` 是浏览器能力的一次性探测脚本（下载协议兼容性、扩展能否写文件），会往真实下载目录写测试文件，不属于常规测试，别在无关环境运行。
 
 冒烟测试需要本机有 Edge 或 Chrome：
 
@@ -59,7 +59,7 @@ npx --yes web-ext lint --source-dir dist/firefox   # Firefox 上架前静态检�
 - `npm run sync:store-readme`：打包后从 `build-info.json` 自动把三个包的体积与 SHA-256 写进 `store/README.md`，不用手抄。
 - `npm run check:release`（`tools/verify-release.mjs`）：发版前一键体检 —— 版本一致性、三个 zip 的完整性与 SHA-256、`store/README.md` 哈希、源码包不含 `dist/docs/store/archive`、正式包调试日志为 stub。
 - `npm run check:mirrors`（`tools/validate-mirrors.mjs`）：清单 schema 门禁；`update-mirrors.yml` 在 bot 提交前也会跑，坏清单进不了 main。
-- `npm run check:idm`：核对 IDM 的「病毒检查」钩子配置（解释器、脚本路径、哈希基线、`[File]` 占位符、值尾部多余换行）。
+- `npm run check:gopeed`：核对 Gopeed 完成脚本的部署版本、哈希基线与回源凭据状态；`npm run check:gopeed:install` 把 `gopeed-hook.ps1`、`hash-hook.ps1`、`hash-hook.sha256` 部署到 `%LOCALAPPDATA%\MirrorFastlane\`。
 
 ### CI
 

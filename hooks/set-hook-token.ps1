@@ -1,11 +1,11 @@
 ﻿# 把 GitHub PAT 写进 hash-hook.ps1 的凭据文件（回源复核用）
 #
 # 最常用：不带任何参数直接运行 —— 先提示粘贴 PAT（不回显），随后自动跑完剩余步骤：
-#   写入加密凭据 → 收紧 ACL → 用 IDM 同款 5.1 解密自检 → 联网验证 GitHub API 认证 → 输出状态
+#   写入加密凭据 → 收紧 ACL → 用 Gopeed 同款 5.1 解密自检 → 联网验证 GitHub API 认证 → 输出状态
 #
 # 本工具可以从任意目录运行（下载文件夹 / U 盘 / 临时目录都行）：
-#   凭据位置以 IDM 注册表里实际挂载的 hash-hook.ps1 所在目录为准，
-#   因为 hash-hook.ps1 只读「自己同目录的 auth.txt」。未挂载 IDM 时退回到本脚本同目录。
+#   凭据位置以 Gopeed 脚本执行里实际挂载的 gopeed-hook.ps1 所在目录为准，
+#   因为 hash-hook.ps1 只读「自己同目录的 auth.txt」。未找到时退回到默认部署目录或本脚本同目录。
 #
 # 用法（推荐同目录的 set-hook-token.cmd，CMD / PowerShell 都能直接跑，不用记变量语法）：
 #   set-hook-token.cmd                                 # 交互输入 PAT，然后自动完成全部步骤
@@ -41,39 +41,73 @@ function Ok   { param([string]$m) Write-Host "[OK] $m" -ForegroundColor Green }
 function Bad  { param([string]$m) Write-Host "[X]  $m" -ForegroundColor Red }
 function Warn { param([string]$m) Write-Host "[!]  $m" -ForegroundColor Yellow }
 
-function Get-IdmHookPath {
-    # IDM「病毒检查」把真正被调用的脚本写在 HKCU\Software\DownloadManager\VScannerParameters。
-    # 这是唯一权威来源：本工具本身可能躺在下载文件夹、U 盘或任意临时目录里。
-    # hash-hook.ps1 读的是「自己同目录的 auth.txt」，所以凭据必须写到那个目录。
+function Get-GopeedHookPath {
+    # Gopeed 2.0 在「设置 → 高级 → 开发者 → 脚本执行」里保存脚本完整路径。
+    # 配置可能在 gopeed.json（旧版）或 BadgerDB 的 storage\gopeed.db（2.0）；
+    # 找不到就退回默认部署目录，因此这里要与 gopeed-hook.ps1 看同一批位置。
+    $cands = @(
+        (Join-Path $env:APPDATA 'Gopeed\gopeed.json'),
+        (Join-Path $env:LOCALAPPDATA 'Gopeed\gopeed.json'),
+        (Join-Path $env:USERPROFILE '.gopeed\gopeed.json')
+    )
     try {
-        $key = 'HKCU:\Software\DownloadManager'
-        if (-not (Test-Path -LiteralPath $key)) { return '' }
-        $p = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-        $raw = ([string]$p.VScannerParameters).Trim()
-        if (-not $raw) { return '' }
-        $hits = @()
-        foreach ($re in @('(?i)-File\s+"([^"]+\.ps1)"', '(?i)-File\s+([^\s"]+\.ps1)')) {
-            foreach ($m in [regex]::Matches($raw, $re)) { $hits += $m.Groups[1].Value.Trim() }
+        $proc = Get-Process -Name 'gopeed' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path } | Select-Object -First 1
+        $bases = @()
+        if ($proc) { $bases += (Split-Path -Parent $proc.Path) }
+        $bases += @("$env:USERPROFILE\scoop\apps\gopeed\current", 'D:\scoop\apps\gopeed\current')
+        foreach ($b in ($bases | Select-Object -Unique)) {
+            $cands += (Join-Path $b 'gopeed.json')
+            $cands += (Join-Path $b 'storage\gopeed.db')
+            $link = Join-Path $b 'storage'
+            try {
+                $tgt = (Get-Item -LiteralPath $link -ErrorAction Stop).Target
+                if ($tgt) { $cands += (Join-Path $tgt 'gopeed.db') }
+            } catch { }
         }
-        foreach ($h in $hits) {
-            if (Test-Path -LiteralPath $h -PathType Leaf) { return $h }
-        }
-        # 参数里写了但文件不存在（脚本被移走/删除），也要带回去提示
-        if ($hits.Count) { return $hits[0] }
     } catch { }
+
+    $patterns = @(
+        '(?i)([A-Za-z]:\\\\[^"\\]*(?:\\\\[^"\\]*)*gopeed-hook\.ps1)',
+        '(?i)([A-Za-z]:\\[^"\r\n]*?gopeed-hook\.ps1)'
+    )
+    foreach ($cfg in ($cands | Select-Object -Unique)) {
+        if (-not (Test-Path -LiteralPath $cfg -PathType Leaf)) { continue }
+        try {
+            if ($cfg -like '*.db') {
+                $fs = [System.IO.File]::Open($cfg, [System.IO.FileMode]::Open,
+                    [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                $ms = New-Object System.IO.MemoryStream
+                try { $fs.CopyTo($ms) } finally { $fs.Dispose() }
+                $raw = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+                $ms.Dispose()
+            } else {
+                $raw = [System.IO.File]::ReadAllText($cfg)
+            }
+            foreach ($pat in $patterns) {
+                foreach ($m in [regex]::Matches($raw, $pat)) {
+                    $h = $m.Groups[1].Value -replace '\\\\+', '\'
+                    if (Test-Path -LiteralPath $h -PathType Leaf) {
+                        $sibling = Join-Path (Split-Path -Parent $h) 'hash-hook.ps1'
+                        if (Test-Path -LiteralPath $sibling -PathType Leaf) { return $sibling }
+                    }
+                }
+            }
+        } catch { }
+    }
     return ''
 }
 
-$idmHook      = Get-IdmHookPath
+$hookDetected = Get-GopeedHookPath
 $deployScript = Join-Path $env:LOCALAPPDATA 'MirrorFastlane\hash-hook.ps1'
 $localHook    = Join-Path $PSScriptRoot 'hash-hook.ps1'
 $mismatch     = $false
 
-# 决策顺序：IDM 实际挂载的 hook > 默认部署目录 > 本脚本所在目录（便携模式）
-if ($idmHook -and (Test-Path -LiteralPath $idmHook -PathType Leaf)) {
-    $authDir  = Split-Path -Parent $idmHook
-    $source   = 'IDM 注册表里挂载的 hash-hook.ps1 所在目录'
-    $hookPath = $idmHook
+# 决策顺序：Gopeed 配置指向的 hook > 默认部署目录 > 本脚本所在目录（便携模式）
+if ($hookDetected) {
+    $authDir  = Split-Path -Parent $hookDetected
+    $source   = 'Gopeed 脚本执行里挂载的 gopeed-hook.ps1 所在目录'
+    $hookPath = $hookDetected
 } elseif (Test-Path -LiteralPath $deployScript -PathType Leaf) {
     $authDir  = Split-Path -Parent $deployScript
     $source   = '默认部署目录 %LOCALAPPDATA%\MirrorFastlane'
@@ -171,13 +205,13 @@ function Read-TokenInteractive {
     return $null
 }
 
-# 写入后的自检：起一个 powershell.exe 5.1 子进程（与 IDM 调用环境一致），
+# 写入后的自检：起一个 powershell.exe 5.1 子进程（与 Gopeed 调用环境一致），
 # 让它自己从凭据文件读 token —— 命令行里绝不出现 token。
 function Invoke-CredentialSelfCheck {
     param([string]$Path, [string]$HookPath, [switch]$SkipNet)
 
     Say ''
-    Say '[3/3] 自检（IDM 同款 powershell.exe 5.1 读回凭据并复核 GitHub API）'
+    Say '[3/3] 自检（Gopeed 同款 powershell.exe 5.1 读回凭据并复核 GitHub API）'
 
     $probe = @'
 param([string]$TokenFile, [string]$HookPath, [switch]$SkipNet)
@@ -257,14 +291,14 @@ exit 0
             }
             return
         }
-        Ok ('5.1 解密成功（' + ($dec[0] -replace '^DECRYPT=OK;LEN=', '') + ' 字符），与 IDM 调用环境一致')
+        Ok ('5.1 解密成功（' + ($dec[0] -replace '^DECRYPT=OK;LEN=', '') + ' 字符），与 Gopeed 调用环境一致')
 
         if ($def.Count) {
             $defPath = $def[0] -replace '^HOOKDEFAULT=', ''
             if ($defPath -eq $Path) {
-                Ok 'IDM 调用 hook 时会在默认路径读到这份凭据（目录一致）'
+                Ok 'Gopeed 调用 hook 时会在默认路径读到这份凭据（目录一致）'
             } else {
-                Warn "目录不一致：IDM hook 默认读 $defPath"
+                Warn "目录不一致：Gopeed hook 默认读 $defPath"
                 Warn "本次写入的是 $Path —— 回源可能读不到，请把 auth.txt 放到 hook 同目录或重跑本工具（不带 -TokenFile）"
             }
         }
@@ -304,19 +338,19 @@ exit 0
     }
 }
 
-$idmShown = if ($idmHook) { $idmHook } else { '未检测到（IDM 未挂载 / 脚本已移动）' }
+$hookShown = if ($hookDetected) { $hookDetected } else { '未检测到（默认部署目录可用）' }
 Say 'mirror-fastlane 回源凭据配置'
 Say "本脚本      $PSCommandPath"
-Say "IDM 挂载    $idmShown"
+Say "Gopeed hook $hookShown"
 Say "凭据目录    $source"
 Say "凭据文件    $TokenFile"
 Say "自检 hook   $hookPath"
 if ($source -like '*便携模式*') {
-    Warn '未检测到 IDM 挂载的 hook，凭据只会写到本脚本同目录（从 GitHub 下载后直接运行的常见情形）'
-    Say  '   把 hash-hook.ps1 挂到 IDM 后请重新运行本工具，或把 auth.txt 复制到 IDM 实际调用的脚本同目录'
+    Warn '未检测到 Gopeed 挂载的 hook，凭据只会写到本脚本同目录（从 GitHub 下载后直接运行的常见情形）'
+    Say  '   用 tools\check-gopeed.ps1 -Install 部署后重新运行本工具，或把 auth.txt 复制到 gopeed-hook.ps1 同目录'
 }
 if ($mismatch) {
-    Warn '你用 -TokenFile 指定的位置与 IDM hook 目录不同，回源可能读不到该凭据'
+    Warn '你用 -TokenFile 指定的位置与 Gopeed hook 目录不同，回源可能读不到该凭据'
 }
 
 if ($Show) {
@@ -414,7 +448,7 @@ Say ''
 Say '--- 完成 ---'
 Say "环境变量 GITHUB_TOKEN：$(Get-EnvTokenInfo)"
 Say '优先级：本凭据文件 > 环境变量。用 -Show 复查，用 -Remove 删除。'
-if ($mismatch) { Warn '本次写入位置与 IDM hook 目录不一致；建议不带 -TokenFile 重跑一次，否则回源可能仍读不到' }
-Say '无需重启 IDM，下一次下载回调即生效。'
+if ($mismatch) { Warn '本次写入位置与 Gopeed hook 目录不一致；建议不带 -TokenFile 重跑一次，否则回源可能仍读不到' }
+Say '无需重启 Gopeed，下一次下载回调即生效。'
 Say ('想立刻验证整条链路：powershell -NoProfile -ExecutionPolicy Bypass -File "' + $hookPath + '" "<下载文件路径>"')
 exit 0

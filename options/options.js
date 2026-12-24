@@ -158,6 +158,7 @@ function renderMirrors() {
     cb.type = 'checkbox';
     cb.dataset.act = 'toggle';
     cb.dataset.id = m.id;
+    cb.dataset.base = m.base;
     cb.checked = !!m.enabled;
     tdOn.appendChild(cb);
     tr.appendChild(tdOn);
@@ -176,7 +177,7 @@ function renderMirrors() {
     hostDiv.textContent = MFL.hostOf(m.base);
     tdName.appendChild(hostDiv);
 
-    // note 与 seedKbps 以前只存在数据里、界面从不显示（比如「IDM 建议 4 连接」这种限流提示）
+    // note 与 seedKbps 以前只存在数据里、界面从不显示（比如镜像作者给的限流提示）
     if (m.note) {
       const noteDiv = document.createElement('div');
       noteDiv.style.cssText = 'color:var(--muted);font-size:11px;margin-top:2px';
@@ -223,20 +224,21 @@ function renderMirrors() {
 
     // 操作
     const tdAct = document.createElement('td');
-    if (!m.permitted) tdAct.appendChild(mkBtn(t('btnGrant', '授权'), 'grant', m.id, ''));
-    tdAct.appendChild(mkBtn(t('btnProbe', '测速'), 'probe', m.id, ''));
-    tdAct.appendChild(mkBtn(t('btnRemove', '删除'), 'remove', m.id, 'danger'));
+    if (!m.permitted) tdAct.appendChild(mkBtn(t('btnGrant', '授权'), 'grant', m, ''));
+    tdAct.appendChild(mkBtn(t('btnProbe', '测速'), 'probe', m, ''));
+    tdAct.appendChild(mkBtn(t('btnRemove', '删除'), 'remove', m, 'danger'));
     tr.appendChild(tdAct);
 
     body.appendChild(tr);
   }
 }
 
-function mkBtn(text, act, id, cls) {
+function mkBtn(text, act, m, cls) {
   const b = document.createElement('button');
   b.textContent = text;
   b.dataset.act = act;
-  b.dataset.id = id;
+  b.dataset.id = m.id;
+  b.dataset.base = m.base;
   if (cls) b.className = cls;
   return b;
 }
@@ -351,11 +353,13 @@ async function refresh() {
 $('mirrorBody').addEventListener('click', async ev => {
   const btn = ev.target.closest('button[data-act]');
   if (!btn) return;
-  const { act, id } = btn.dataset;
+  const { act, id, base } = btn.dataset;
+  // id 由 host 派生可能撞车，按 id + base 精确定位这一行
+  const findRow = list => (list || []).find(x => x.id === id && x.base === base);
 
   if (act === 'probe') {
     btn.disabled = true; btn.textContent = '…';
-    const r = await send('probe-one', { id });
+    const r = await send('probe-one', { id, base });
     if (r && r.reason === 'no-permission') toast('该镜像尚未授权，请先点「授权」');
     else if (r && r.verdict && !r.verdict.ok) toast('不可用：' + r.verdict.reason);
     btn.disabled = false; btn.textContent = t('btnProbe', '测速');
@@ -363,25 +367,25 @@ $('mirrorBody').addEventListener('click', async ev => {
   }
 
   if (act === 'remove') {
-    const m = state.mirrors.find(x => x.id === id);
+    const m = findRow(state.mirrors);
     if (!m || !confirm('删除镜像 ' + m.name + '？')) return;
     await send('remove-mirror', { id, base: m.base });
     return;
   }
 
   if (act === 'grant') {
-    const m = state.mirrors.find(x => x.id === id);
+    const m = findRow(state.mirrors);
     if (!m) return;
     const ok = await requestOrigin(m.base);
     if (ok) {
       // 以浏览器真实状态回填（以前直接写 permitted=true，会出现「显示已授权但测不了」）
       const r = await send('refresh-permissions');
-      const cur = r && r.state ? (r.state.mirrors || []).find(x => x.id === id) : null;
+      const cur = r && r.state ? findRow(r.state.mirrors) : null;
       if (cur && !cur.permitted) {
         return toast('浏览器没有真正授予这个域名，请在「站点访问权限」里确认后重试');
       }
       toast('已授权，正在测速…');
-      await send('probe-one', { id });
+      await send('probe-one', { id, base: m.base });
     } else {
       toast('未获得授权');
     }
@@ -391,7 +395,7 @@ $('mirrorBody').addEventListener('click', async ev => {
 $('mirrorBody').addEventListener('change', async ev => {
   const cb = ev.target.closest('input[data-act="toggle"]');
   if (!cb) return;
-  await send('toggle-mirror', { id: cb.dataset.id, enabled: cb.checked });
+  await send('toggle-mirror', { id: cb.dataset.id, base: cb.dataset.base, enabled: cb.checked });
 });
 
 async function requestOrigin(base) {
@@ -427,7 +431,7 @@ async function toggleHashFlag(flag, el) {
   // 先 await 读一次 state 手势就丢了 —— 表现就是弹窗不出现、开关自己弹回去。
   if (el.checked && !(await ensureApiPermission())) {
     el.checked = false;
-    showPermHelp();
+    showPermHelp('', 'api');
     return toast('未获得 api.github.com 授权，取不到期望哈希');
   }
 
@@ -480,7 +484,7 @@ $('enableAutoHash').addEventListener('click', async () => {
   dbg('ui', '点击 → 一键开启自动校验');
   // permissions.request 必须在用户手势的调用栈里发起，所以先申请再保存
   if (!(await ensureApiPermission())) {
-    showPermHelp();
+    showPermHelp('', 'api');
     return toast('未获得 api.github.com 授权，取不到期望哈希');
   }
   const token = $('token').value.trim();
@@ -547,15 +551,25 @@ async function requestRawBundle(originsOnly) {
   // 先 await 一次 permissions.contains 就会丢手势，弹窗不出现、开关自己弹回。
   // Firefox 上也不申请 webRequest（可选 API 权限的运行时申请不可靠）：
   // raw 加速只依赖 host 权限，统计在 Firefox 上降级为「无法观测」，不影响加速。
-  const req = { origins };
-  if (!isFirefoxBrowser()) req.permissions = ['webRequest'];
-  try {
-    return { ok: await ext.permissions.request(req), origins };
-  } catch {
-    // Chromium 上若整体申请被拒（例如 webRequest 不可选），退回只申请 host 权限
-    try { return { ok: await ext.permissions.request({ origins }), origins }; }
-    catch { return { ok: false, origins }; }
+  //
+  // Chromium 上必须把 host 权限和 webRequest 拆成两次：
+  // permissions.request({origins, permissions}) 是原子的，只要 webRequest 没给，
+  // 整个请求就返回 false，连站点访问也不会授予 —— 表现就是「明明点了站点访问允许，
+  // 却一直提示未授权」。webRequest 只影响失败率统计，不该挡住加速本身。
+  const ff = isFirefoxBrowser();
+  const originsReq = ext.permissions.request({ origins });
+  const wrCheck = ff ? Promise.resolve(true)
+    : ext.permissions.contains({ permissions: ['webRequest'] }).catch(() => false);
+  let ok = false;
+  try { ok = await originsReq; }
+  catch (e) { dbg('perm', 'raw 域名授权异常', String(e && e.message ? e.message : e)); }
+  let wrOk = await wrCheck;
+  if (ok && !ff && !wrOk) {
+    try { wrOk = await ext.permissions.request({ permissions: ['webRequest'] }); }
+    catch (e) { dbg('perm', 'webRequest 授权异常', String(e && e.message ? e.message : e)); }
   }
+  dbg('perm', 'raw 域名/统计授权', { ok, origins, wrOk });
+  return { ok, origins, wrOk };
 }
 
 /** 两个 raw 开关（改写行为 / 统计卡片）共用这一个处理函数 */
@@ -566,14 +580,17 @@ async function handleRawToggle(el) {
       el.checked = false;
       $('rawEnabled').checked = false;
       $('rawEnabled2').checked = false;
-      showPermHelp();
+      showPermHelp('', 'raw');
       return toast('未获得 raw 相关授权，raw 加速没有开启');
     }
-    let wrOk = false;
-    try { wrOk = await ext.permissions.contains({ permissions: ['webRequest'] }); } catch {}
-    if (!wrOk) {
-      toast(isEn() ? 'Raw is on, but failure-rate stats are unavailable on this browser'
-        : '已开启 raw 加速，但此浏览器不支持失败率统计');
+    if (!r.wrOk) {
+      toast(isEn()
+        ? (isFirefoxBrowser()
+          ? 'Raw is on, but failure-rate stats are unavailable on Firefox'
+          : 'Raw is on; webRequest was not granted, so failure-rate stats are off (acceleration works)')
+        : (isFirefoxBrowser()
+          ? '已开启 raw 加速，但 Firefox 不支持失败率统计'
+          : '已开启 raw 加速；未授予 webRequest，失败率统计不可用（不影响加速），可在扩展详情页 → 权限里允许'));
     }
   }
   await send('save-settings', { patch: { raw: Object.assign({}, state.settings.raw, { enabled: el.checked }) } });
@@ -590,17 +607,62 @@ $('rawEnabled2').addEventListener('change', e => handleRawToggle(e.target));
  * 用户只看到「未获得授权」是没法自救的，这里把下一步直接写出来。
  */
 function permHelpTarget() {
-  return isFirefoxBrowser() ? 'about:addons' : 'edge://extensions';
+  if (isFirefoxBrowser()) return 'about:addons';
+  const ua = navigator.userAgent || '';
+  return /Edg\//i.test(ua) ? 'edge://extensions' : 'chrome://extensions';
 }
 
-function showPermHelp(extra) {
-  const text = isEn()
-    ? (isFirefoxBrowser()
-      ? 'Firefox remembers a denied permission and will not ask again. Open about:addons → Mirror Fastlane → Permissions → enable site access, then click Authorize again.'
-      : 'The browser did not grant the permission. Open the extension details → Site access → Allow, then retry.')
-    : (isFirefoxBrowser()
-      ? 'Firefox 会记住「拒绝」，之后不会再弹窗。请打开 about:addons → 镜像快车道 → 权限 → 打开「访问网站」，再回来点一次授权。'
-      : '浏览器没有真正授予权限。请打开扩展详情页 → 站点访问权限 → 允许，再回来重试。');
+/** 按浏览器真实状态指出到底缺哪一项，避免「已授权站点访问却只看到一句笼统提示」 */
+async function permDiagnostics() {
+  const d = { raw: false, api: false, webRequest: false, shardMissing: [] };
+  try { d.raw = await ext.permissions.contains({ origins: ['https://raw.githubusercontent.com/*'] }); } catch {}
+  try { d.api = await ext.permissions.contains({ origins: ['https://api.github.com/*'] }); } catch {}
+  try { d.webRequest = await ext.permissions.contains({ permissions: ['webRequest'] }); } catch {}
+  // 分片域名也要核对：raw 主机已授权但某个分片被拒时，requestRawBundle 整体返回 false，
+  // 只提示「缺 webRequest」会把用户带偏
+  const shardMissing = [];
+  for (const origin of rawShardOrigins()) {
+    try {
+      if (!await ext.permissions.contains({ origins: [origin] })) {
+        shardMissing.push(origin.replace(/^https:\/\/|\/\*$/g, ''));
+      }
+    } catch { /* ignore */ }
+  }
+  d.shardMissing = Array.from(new Set(shardMissing));
+  return d;
+}
+
+async function showPermHelp(extra, need) {
+  const d = await permDiagnostics();
+  const ff = isFirefoxBrowser();
+  const missing = [];
+  if (need === 'raw' && !d.raw) missing.push('raw.githubusercontent.com');
+  if (need === 'raw') missing.push(...d.shardMissing);
+  if (need === 'api' && !d.api) missing.push('api.github.com');
+  const onlyWr = need === 'raw' && d.raw && !d.shardMissing.length && !d.webRequest && !ff;
+
+  let text;
+  if (isEn()) {
+    if (onlyWr) {
+      text = 'Site access is granted; only the optional webRequest permission is missing. It affects failure-rate stats, not acceleration. Enable it under extension details → Permissions if you want stats.';
+    } else if (ff) {
+      text = 'Firefox remembers a denied permission and will not ask again. Open about:addons → Mirror Fastlane → Permissions → enable site access, then click Authorize again.';
+    } else if (missing.length) {
+      text = 'Not granted yet: ' + missing.join(', ') + '. Open extension details → Site access → Allow (or choose "Allow on all sites"), then retry.';
+    } else {
+      text = 'The browser did not grant the permission. Open the extension details → Site access → Allow, then retry.';
+    }
+  } else {
+    if (onlyWr) {
+      text = '站点访问已授予，只差可选的 webRequest 权限：它只影响 raw 失败率统计，不影响加速。想要统计可在扩展详情页 → 权限里允许它。';
+    } else if (ff) {
+      text = 'Firefox 会记住「拒绝」，之后不会再弹窗。请打开 about:addons → 镜像快车道 → 权限 → 打开「访问网站」，再回来点一次授权。';
+    } else if (missing.length) {
+      text = '浏览器还没授予：' + missing.join('、') + '。请打开扩展详情页 → 站点访问权限 → 允许该站点（或直接选「在所有网站上允许」），再回来重试。';
+    } else {
+      text = '浏览器没有真正授予权限。请打开扩展详情页 → 站点访问权限 → 允许，再回来重试。';
+    }
+  }
   $('permHelpText').textContent = (extra ? extra + ' ' : '') + text;
   $('permHelp').style.display = '';
 }
@@ -620,14 +682,11 @@ $('permHelpCopy').addEventListener('click', async () => {
 async function checkPermsOnRender() {
   if (!state) return;
   const s = state.settings || {};
-  let missing = false;
-  if (s.raw && s.raw.enabled) {
-    try { missing = !(await ext.permissions.contains({ origins: ['https://raw.githubusercontent.com/*'] })); } catch { /* ignore */ }
-  }
-  if (!missing && s.hash && s.hash.enabled) {
-    try { missing = !(await ext.permissions.contains({ origins: ['https://api.github.com/*'] })); } catch { /* ignore */ }
-  }
-  if (missing) showPermHelp(); else hidePermHelp();
+  const d = await permDiagnostics();
+  let need = '';
+  if (s.raw && s.raw.enabled && !d.raw) need = 'raw';
+  else if (s.hash && s.hash.enabled && !d.api) need = 'api';
+  if (need) showPermHelp('', need); else hidePermHelp();
 }
 
 /* --------------------------------- 一键自检 --------------------------------- */

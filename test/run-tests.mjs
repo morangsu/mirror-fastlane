@@ -191,6 +191,7 @@ eq('可信度 pass 被解析', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|
 eq('可信度 pass-unverified 被解析',
   MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|pass-unverified').trust, 'pass-unverified');
 eq('可信度 conflict 被解析', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|conflict').trust, 'conflict');
+eq('可信度 fail 被解析', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|fail').trust, 'fail');
 eq('乱写的可信度被丢弃', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|trusted').trust, '');
 
 const merged = MFL.mergeOutbox([
@@ -297,7 +298,7 @@ try {
     calls.some(u => u.includes('/releases/tags/v1.0.0')) && !calls.some(u => u.includes('per_page')),
     calls.join(' | '));
 
-  // 用户从 IDM / 下载项复制来的往往是 DNR 重定向后的镜像地址，
+  // 用户从下载项复制来的往往是 DNR 重定向后的镜像地址，
   // 整条「取官方 digest」链路也必须能吃下这种输入
   const r1m = await GHH.resolveExpected(
     'https://gh.monlor.com/https://github.com/o/r/releases/download/v1.0.0/foo-1.0.0.zip', '', MFL);
@@ -502,6 +503,25 @@ eq('下载失败 → 跳过', AH.decide({ name: 'x.zip', path: 'p', hash: H1, st
 eq('无哈希 → 跳过', AH.decide({ name: 'x.zip', path: 'p', hash: '', status: 'ok', ts: now }, intents, now).reason, 'no-hash');
 eq('哈希格式不对 → 跳过', AH.decide({ name: 'x.zip', path: 'p', hash: 'xyz', status: 'ok', ts: now }, intents, now).reason, 'no-hash');
 eq('找不到对应下载意图 → 跳过', AH.decide(e1, [], now).reason, 'no-intent');
+
+/* outbox 回流：结论映射与看门狗 */
+eq('pass → 校验通过', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|ok|1700000000000|pass')).label, '校验通过');
+eq('pass-unverified → 未复核', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|ok|1700000000000|pass-unverified')).tone, 'warn');
+eq('fail 状态+fail 标记 → 哈希不符', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|fail|1700000000000|fail')).label, '哈希不符');
+eq('conflict 状态+conflict 标记 → 来源冲突', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|conflict|1700000000000|conflict')).label, '哈希来源冲突');
+eq('下载失败（无哈希）→ 下载失败', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip||fail|1700000000000')).label, '下载失败');
+eq('空条目 → 暂无结果', AH.classifyResult(null).label, '暂无结果');
+
+const task = { name: 'X.ZIP', at: now - 20 * 60 * 1000 };
+eq('超时且无结果 → 命中看门狗', AH.pendingTask(task, [], now).name, 'X.ZIP');
+eq('超时但已有对应结果 → 不报警', AH.pendingTask(task, [e1], now), null);
+eq('未超时 → 不报警', AH.pendingTask({ name: 'X.ZIP', at: now - 60 * 1000 }, [], now), null);
+eq('无 lastTask → 不报警', AH.pendingTask(null, [], now), null);
+const seen = AH.pushSeen([], [e1, e2]);
+eq('已见集合去重', seen.length, 2);
+let manySeen = [];
+for (let i = 0; i < 300; i++) manySeen = AH.pushSeen(manySeen, [{ path: 'p' + i, ts: now + i }]);
+eq('已见集合限长', manySeen.length, AH.MAX_SEEN_KEYS);
 
 /* 校验文件解析 */
 eq('单值边车文件', GHH.parseChecksumText(H1 + '\n', 'whatever.zip'), H1);

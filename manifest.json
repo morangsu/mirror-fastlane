@@ -74,6 +74,7 @@
     "128": "icons/icon128.png"
   },
   "optional_permissions": [
-    "webRequest"
+    "webRequest",
+    "notifications"
   ]
 }

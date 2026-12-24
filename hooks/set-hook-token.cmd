@@ -3,7 +3,7 @@ setlocal
 rem mirror-fastlane: write/read the GitHub token used by hash-hook.ps1
 rem Works from both CMD and PowerShell, no environment variable expansion needed.
 rem Can be launched from ANY folder (Downloads, USB, temp): the credential path is
-rem resolved from the hash-hook.ps1 that IDM actually invokes.
+rem resolved from the gopeed-hook.ps1 that Gopeed actually invokes.
 rem Running with no arguments prompts for the PAT and then runs every remaining step.
 rem Examples:
 rem   set-hook-token.cmd                 interactive PAT, then write + verify (recommended)

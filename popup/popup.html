@@ -21,6 +21,9 @@
   .row + .row { border-top: 1px solid #d8dee4; margin-top: 4px; padding-top: 7px; }
   .muted { color: #57606a; font-size: 12px; }
   .val { font-weight: 600; }
+  .val.ok { color: #1a7f37; }
+  .val.warn { color: #bf8700; }
+  .val.fail { color: #cf222e; }
   .actions { display: flex; gap: 8px; margin-top: 12px; }
   button {
     flex: 1; padding: 7px 10px; font-size: 12.5px; cursor: pointer;
@@ -44,6 +47,9 @@
     button:hover { background: #373e47; }
     button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
     button.primary:hover { background: #2d7ff0; }
+    .val.ok { color: #3fb950; }
+    .val.warn { color: #d29922; }
+    .val.fail { color: #f85149; }
   }
 </style>
 </head>
@@ -62,6 +68,10 @@
     <div class="row">
       <span class="muted">上次测速</span>
       <span class="val" id="probe">—</span>
+    </div>
+    <div class="row">
+      <span class="muted">校验结果</span>
+      <span class="val" id="verify">—</span>
     </div>
     <div class="row">
       <span class="switch">

@@ -21,6 +21,10 @@ const K = {
   hashSeen: 'hashSeen',
   hashResults: 'hashResults',
   hashStatus: 'hashStatus',
+  outboxSeen: 'outboxSeen',     // 已读过的 outbox 条目键（用于只通知新增行）
+  outboxRows: 'outboxRows',     // 最近 outbox 条目快照（供 popup / 看门狗使用）
+  outboxReady: 'outboxReady',   // 是否已授权并成功读过 outbox
+  verifyStatus: 'verifyStatus', // 最近一条校验结论
   ruleFingerprint: 'ruleFingerprint',
   rawSample: 'rawSample',       // 最近 N 条「看得到结果」的 raw 请求
   rawPending: 'rawPending',     // 已发起、还没结算的 raw 请求（跨 SW 唤醒保留）
@@ -41,6 +45,7 @@ const PROBE_GAP_MS = 30 * 60 * 1000;   // 按需探测的最小间隔
 const ALARM_PROBE = 'mfl-probe';
 const ALARM_TICK = 'mfl-tick';
 const ALARM_LIST = 'mfl-list';
+const ALARM_OUTBOX = 'mfl-outbox';
 const LIST_REFRESH_MS = 24 * 3600 * 1000;   // 远程清单超过这个时间没取到过就自动拉一次
 const LIST_RETRY_MS = 30 * 60 * 1000;       // 失败后的最小重试间隔：避免每次 SW 唤醒都重打一遍候选源
 const LIST_DELETE_MS = 24 * 3600 * 1000;    // 镜像连续缺失超过这个时间才从列表移除（抗抖动）
@@ -620,8 +625,119 @@ async function recordIntent(url, name) {
 }
 
 async function getHashStatus() {
-  const o = await ext.storage.local.get([K.intents, 'lastTask']);
-  return { intents: (o[K.intents] || []).length, lastTask: o.lastTask || null };
+  const o = await ext.storage.local.get([
+    K.intents, 'lastTask', K.outboxReady, K.outboxRows, K.verifyStatus,
+  ]);
+  const rows = Array.isArray(o[K.outboxRows]) ? o[K.outboxRows] : [];
+  const lastTask = o.lastTask || null;
+  const outboxReady = !!o[K.outboxReady];
+  return {
+    intents: (o[K.intents] || []).length,
+    lastTask,
+    outboxReady,
+    verifyStatus: o[K.verifyStatus] || null,
+    recent: rows.slice(0, 5),
+    // 看门狗：只有在「已授权读 outbox」时才判断，避免未授权用户看到误报
+    pending: outboxReady ? AH.pendingTask(lastTask, rows) : null,
+  };
+}
+
+/* ---------------------- outbox 自动回流（Chromium） ----------------------
+ * 浏览器下载的 task.json 由本地 Gopeed 脚本写出结果到 outbox.txt。
+ * 校验页授权的 FSA 句柄存在 IDB 里，后台每分钟读一次：
+ *   - 结果回填到扩展状态，popup 直接可见；
+ *   - 新结果用扩展自身的 notifications 弹窗（可选权限），不再依赖 PowerShell 通知权限。
+ * Firefox 没有 File System Access API，自动回流不可用，仍由脚本通知 + 校验页手动查看。
+ */
+let outboxBusy = false;
+
+async function getOutboxHandle() {
+  try { const f = await IDB.get('outboxFile'); if (f) return { kind: 'file', handle: f }; } catch { }
+  try { const d = await IDB.get(IDB.HANDLE_KEY); if (d) return { kind: 'dir', handle: d }; } catch { }
+  return null;
+}
+
+async function readOutboxText(rec) {
+  const h = rec.handle;
+  if (typeof h.queryPermission === 'function') {
+    const p = await h.queryPermission({ mode: 'read' });
+    if (p !== 'granted') return null;
+  }
+  if (rec.kind === 'file') return await (await h.getFile()).text();
+  for (const rel of ['_mfl-tasks', '']) {
+    try {
+      const dir = rel ? await h.getDirectoryHandle(rel) : h;
+      const fh = await dir.getFileHandle('outbox.txt');
+      return await (await fh.getFile()).text();
+    } catch { /* 换下一个位置 */ }
+  }
+  return null;
+}
+
+async function syncAlarmOutbox(want) {
+  const cur = await ext.alarms.get(ALARM_OUTBOX);
+  if (!want) { if (cur) await ext.alarms.clear(ALARM_OUTBOX); return; }
+  if (!cur || cur.periodInMinutes !== 1) await ext.alarms.create(ALARM_OUTBOX, { periodInMinutes: 1 });
+}
+
+async function pollOutbox() {
+  if (outboxBusy) return { ok: false, busy: true };
+  outboxBusy = true;
+  try {
+    const rec = await getOutboxHandle();
+    if (!rec) { await syncAlarmOutbox(false); return { ok: false, reason: 'no-handle' }; }
+    const text = await readOutboxText(rec);
+    if (text == null) { await syncAlarmOutbox(false); return { ok: false, reason: 'no-permission' }; }
+    await syncAlarmOutbox(true);
+
+    const entries = MFL.mergeOutbox(text.split(/\r?\n/), 200);
+    const o = await ext.storage.local.get([K.outboxSeen, K.intents, 'lastTask']);
+    const seen = Array.isArray(o[K.outboxSeen]) ? o[K.outboxSeen] : [];
+    const isFirst = seen.length === 0;
+    const fresh = AH.freshEntries(seen, entries);
+    const patch = {
+      [K.outboxSeen]: AH.pushSeen(seen, entries),
+      [K.outboxRows]: entries.slice(0, 50),
+      [K.outboxReady]: true,
+    };
+    if (entries.length) {
+      const top = entries[0];
+      const c = AH.classifyResult(top);
+      patch[K.verifyStatus] = {
+        name: top.name, path: top.path, hash: top.hash, status: top.status,
+        trust: top.trust, ts: top.ts, label: c.label, tone: c.tone,
+      };
+    }
+    await ext.storage.local.set(patch);
+
+    // 首次授权只建立基线，不把历史记录一口气弹成通知
+    if (!isFirst && fresh.length) {
+      let canNotify = false;
+      try { canNotify = await ext.permissions.contains({ permissions: ['notifications'] }); } catch { }
+      if (canNotify && ext.notifications && ext.notifications.create) {
+        for (const e of fresh.slice(0, 3)) {
+          const c = AH.classifyResult(e);
+          if (!c.title) continue;
+          const id = 'mfl-verify-' + e.ts + '-' + Math.random().toString(36).slice(2, 8);
+          try {
+            ext.notifications.create(id, {
+              type: 'basic',
+              iconUrl: ext.runtime.getURL('icons/icon48.png'),
+              title: '镜像快车道 · ' + c.title,
+              message: c.body,
+            });
+          } catch (err) { dbg('outbox', '系统通知失败', String(err && err.message ? err.message : err)); }
+        }
+      }
+      dbg('outbox', '发现新校验结果', { count: fresh.length, latest: entries[0] && entries[0].name });
+    }
+    return { ok: true, entries: entries.length, fresh: fresh.length, pending: AH.pendingTask(o.lastTask, entries) };
+  } catch (e) {
+    dbg('outbox', '读取 outbox 异常', String(e && e.message ? e.message : e));
+    return { ok: false, error: String(e && e.message ? e.message : e) };
+  } finally {
+    outboxBusy = false;
+  }
 }
 
 async function hasApiPermission() {
@@ -681,7 +797,9 @@ async function writeTaskFile(task) {
       conflictAction: 'overwrite',
       saveAs: false,
     });
-    DBG.log('task', '任务文件已写入', { id, path: TASK_FOLDER + '/' + name + '.task.json', scheme: made.url.slice(0, 12) });
+    DBG.log('task', '任务文件已写入', {
+      id, path: TASK_FOLDER + '/' + name + '.task.json', scheme: made.url.slice(0, 12),
+    });
     // 从下载列表移除记录（只清历史，不删文件），避免每次下载都留痕
     setTimeout(() => { try { ext.downloads.erase({ id }); } catch { } }, 2000);
     if (made.revoke) setTimeout(() => { try { URL.revokeObjectURL(made.url); } catch { } }, 3000);
@@ -783,6 +901,10 @@ async function syncAlarms() {
   } else if (!curList || curList.periodInMinutes !== 720) {
     await ext.alarms.create(ALARM_LIST, { periodInMinutes: 720 });
   }
+
+  // outbox 轮询只在用户授权过文件/目录时才排期，默认不空转唤醒 SW
+  const handle = await getOutboxHandle().catch(() => null);
+  await syncAlarmOutbox(!!handle);
 }
 
 ext.alarms.onAlarm.addListener(async alarm => {
@@ -795,6 +917,8 @@ ext.alarms.onAlarm.addListener(async alarm => {
     await applyRules();
   } else if (alarm.name === ALARM_LIST) {
     maybeRefreshList(false).catch(() => {});
+  } else if (alarm.name === ALARM_OUTBOX) {
+    await pollOutbox();
   }
 });
 
@@ -922,7 +1046,13 @@ const handlers = {
   },
 
   'toggle-mirror': async msg => {
-    await mutateMirrors(list => list.map(m => m.id === msg.id ? Object.assign({}, m, { enabled: !!msg.enabled }) : m));
+    await mutateMirrors(list => {
+      // id 由 host 派生，a-b.com 与 a.b.com 会撞车；优先按 base 精确匹配
+      let idx = msg.base ? list.findIndex(m => MFL.normalizeBase(m.base) === MFL.normalizeBase(msg.base)) : -1;
+      if (idx < 0) idx = list.findIndex(m => m.id === msg.id);
+      if (idx < 0) return undefined;
+      return list.map((m, i) => i === idx ? Object.assign({}, m, { enabled: !!msg.enabled }) : m);
+    });
     await applyRules();
     return { ok: true, state: await getState() };
   },
@@ -933,7 +1063,10 @@ const handlers = {
   'probe-these': async msg => probeAll('manual', msg.ids || []),
   'probe-one': async msg => {
     const list = await getMirrors();
-    const m = list.find(x => x.id === msg.id);
+    // 同上：按 base 精确定位，避免撞 id 时测错行
+    let idx = msg.base ? list.findIndex(x => MFL.normalizeBase(x.base) === MFL.normalizeBase(msg.base)) : -1;
+    if (idx < 0) idx = list.findIndex(x => x.id === msg.id);
+    const m = idx < 0 ? null : list[idx];
     if (!m) return { ok: false };
     const permitted = await hasPermission(m.base);
     if (!permitted) return { ok: false, reason: 'no-permission' };
@@ -942,7 +1075,7 @@ const handlers = {
     const raw = verdict.ok ? await probeRawOne(m) : null;
     const at = Date.now();
     await mutateMirrors(latest => latest.map(x => {
-      if (x.id !== msg.id) return x;
+      if (x.id !== m.id || MFL.hostOf(x.base) !== MFL.hostOf(m.base)) return x;
       const fail = verdict.ok ? 0 : ((x.stats && x.stats.failures) || 0) + 1;
       return Object.assign({}, x, {
         healthy: fail < 3,
@@ -1010,8 +1143,17 @@ const handlers = {
 
   'hash-state': async () => Object.assign({ ok: true }, await getHashStatus()),
 
+  'poll-outbox': async () => {
+    const r = await pollOutbox();
+    await syncAlarms();
+    return r;
+  },
+
   'hash-forget': async () => {
-    await ext.storage.local.remove([K.intents, 'lastTask', K.hashSeen, K.hashResults, 'hashStatus']);
+    await ext.storage.local.remove([
+      K.intents, 'lastTask', K.hashSeen, K.hashResults, 'hashStatus',
+      K.outboxSeen, K.outboxRows, K.outboxReady, K.verifyStatus,
+    ]);
     return Object.assign({ ok: true }, await getHashStatus());
   },
 
@@ -1041,7 +1183,7 @@ const handlers = {
 };
 
 // 轮询类消息每隔几秒就来一次，记进日志只会淹没真正的操作
-const QUIET_MSG = new Set(['get-state', 'hash-state', 'badge-info', 'maybe-probe', 'sync-alarms']);
+const QUIET_MSG = new Set(['get-state', 'hash-state', 'badge-info', 'maybe-probe', 'sync-alarms', 'poll-outbox']);
 
 function briefResult(r) {
   if (!r || typeof r !== 'object') return { value: r };

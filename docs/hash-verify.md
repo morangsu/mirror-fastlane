@@ -31,7 +31,7 @@
 | 没有任务文件（非 GitHub 或绕过扩展的下载） | **静默退出**：不弹通知、不写记录、不算哈希 |
 | 想只算一下最新下载文件的哈希 | 手动加 `-ScanRecent`，此时只报本地值，徽章为「仅本地值」，绝不判通过 |
 
-挂到 IDM 上之后，下载普通文件不会被「已计算哈希」打扰，也不会把无关文件混进校验历史。
+挂到 Gopeed 上之后，下载普通文件不会被「已计算哈希」打扰，也不会把无关文件混进校验历史。
 
 ## 脚本会自动找下载目录
 
@@ -40,15 +40,14 @@
 ```
 Chrome / Edge / Brave / Chromium / Vivaldi 各 Profile 的 download.default_directory
 Firefox 各 Profile 的 browser.download.dir
-IDM 的 LocalPathW
 系统「下载」已知文件夹
 ```
 
-浏览器下载目录与 IDM 目录不同时，脚本会把两边都扫一遍。
+`gopeed-hook.ps1` 会从 Gopeed 配置读出下载根目录作为 `-DownloadDir`，再把 `GOPEED_TASK_PATH` 所在目录通过 `-ExtraDir` 追加进来：下载根目录排在前面（任务文件与 `outbox.txt` 都在那里），分类子目录排在后面，两边都能扫到。也可以直接用 `-DownloadDir` 显式指定一个或多个目录（逗号 / 分号分隔）。
 
 ## 下载文件在子文件夹里也没问题
 
-IDM 默认按类型分类存放（`Archives/`、`Programs/`、`Documents/`、`Images/`、`Videos/`…）。脚本递归查找，只跳过 `_mfl-tasks` 自身和临时文件（`.part` / `.dwl` / `.aria2` 等）。
+下载器可能按类型分类存放（`Archives/`、`Programs/`、`Documents/`、`Images/`、`Videos/`…）。脚本递归查找，只跳过 `_mfl-tasks` 自身和临时文件（`.part` / `.dwl` / `.aria2` 等）。
 
 ## 判定规则
 
@@ -135,7 +134,7 @@ pwsh -NoProfile -File hooks\check-integrity.ps1 -Update
 
 ## 重复下载同一个文件
 
-IDM 遇到同名文件会提示，两种选择脚本都认：
+下载器遇到同名文件时，两种选择脚本都认：
 
 | 你的选择 | 磁盘上的结果 | 脚本怎么找 |
 |---|---|---|
@@ -148,7 +147,9 @@ IDM 遇到同名文件会提示，两种选择脚本都认：
 - 新的副本或覆盖后的文件会被选中；
 - 用户取消下载时，任务文件留着等 30 秒，之后按过期处理。
 
-任务文件本身不会因为重命名而堆积 —— IDM 重命名的是下载的文件，扩展写的任务文件始终是 `<原文件名>.task.json`，重复下载时直接覆盖。如果有人把文件改成完全无关的名字，脚本就找不到了，这种情况用校验页手动校验。
+任务文件本身不会因为重命名而堆积 —— 下载器重命名的是下载的文件，扩展写的任务文件始终是 `<原文件名>.task.json`，重复下载时直接覆盖。如果有人把文件改成完全无关的名字，脚本就找不到了，这种情况用校验页手动校验。
+
+脚本只认 `_mfl-tasks\*.task.json`（且内容符合 `v=2` + `name` + GitHub `url`），下载根目录里其它普通 `.json` 一律忽略，不会误读也不会误删。
 
 ## 目录整洁
 
@@ -156,7 +157,7 @@ IDM 遇到同名文件会提示，两种选择脚本都认：
 
 ```
 下载目录\
-├── Archives\  Programs\  Documents\ …     ← 你的文件（IDM 分类）
+├── Archives\  Programs\  Documents\ …     ← 你的文件（下载器分类，可选）
 └── _mfl-tasks\
     ├── foo.zip.task.json                  ← 待校验任务，用完即删
     └── outbox.txt                         ← 校验历史（保留最近 200 条 / 7 天）
@@ -168,48 +169,57 @@ IDM 遇到同名文件会提示，两种选择脚本都认：
 
 ## 查看历史
 
-校验结果写在 `_mfl-tasks\outbox.txt`。在校验页授权下载根目录即可查看（脚本会先找 `_mfl-tasks`，找不到再兼容旧版写在根目录的 `outbox.txt`）。纯展示用途，不授权也不影响自动校验。
+校验结果写在 `_mfl-tasks\outbox.txt`。在校验页点「打开 outbox.txt」或「授权整个文件夹」后：
+
+- 校验页可查看历史列表（脚本会先找 `_mfl-tasks`，找不到再兼容旧版写在根目录的 `outbox.txt`）；
+- Chrome / Edge 上扩展还会每分钟自动读取新结果，在弹窗里显示最近一次结论，并用浏览器通知弹窗（授权 outbox 时会一并申请可选的通知权限）。这样即使 PowerShell 的通知权限被系统挡住，也能看到校验结果；
+- 不授权也不影响自动校验，只是扩展无从读取结果，需手动打开 `outbox.txt` 查看。Firefox 没有 File System Access API，自动回流不可用，仍由脚本通知 + 手动查看。
 
 ## 边界
 
 - 扩展只能把任务文件写进**浏览器自己的下载目录**（`downloads` API 的硬边界，越界路径一律拒绝）；
 - 直接往下载器里粘贴 GitHub 链接（不经过页面点击）不会产生任务文件，这种用校验页手动校验；
-- Firefox 的下载目录若与 IDM 目录不同，脚本会两边都扫，但任务文件只落在浏览器那边。
+- Firefox 的下载目录若与 Gopeed 目录不同，脚本会两边都扫，但任务文件只落在浏览器那边。
 
-## 脚本挂载方式
+## 脚本挂载方式（Gopeed 2.0）
 
-**这个脚本不在扩展包内，需要你自己下载。** 使用前请阅读源码并自行审查其安全性与可靠性；作者仅保证它在开发者本人的设备上可用，不对其他环境作任何承诺。
+**这些脚本不在扩展包内，需要你自己部署。** 使用前请阅读源码并自行审查其安全性与可靠性；作者仅保证它在开发者本人的设备上可用，不对其他环境作任何承诺。
 
-- aria2 / Motrix / Gopeed：把脚本挂到「下载完成」与「下载失败」回调；
-- IDM：见下。
-
-**IDM** 没有通用的「下载完成后运行程序」选项，唯一可用的钩子是「病毒检查」那一栏（官方文档明确：下载完成时用 `[File]` 替换成文件路径去 CreateProcess）。设置路径：
-
-1. 选项 → 「下载」标签页 → 「病毒检查设置」→ 编辑；
-2. 程序填 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`；
-3. 参数填（路径换成你自己的，`[File]` 原样保留）：
+1. 部署脚本（把 `gopeed-hook.ps1`、`hash-hook.ps1`、`hash-hook.sha256` 放在一起）：
 
    ```
-   -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%LOCALAPPDATA%\MirrorFastlane\hash-hook.ps1" "[File]"
+   npm run check:gopeed:install
    ```
 
-4. 确定保存。
+   默认部署到 `%LOCALAPPDATA%\MirrorFastlane\`。仓库移动或重新 clone 都不影响挂载。
 
-解释器用哪个都行，实测同一脚本（含目录探测）的启动开销：
+2. Gopeed → 设置 → 高级 → 开发者 → 脚本执行 → 开启，添加：
 
-| 解释器 | 路径 | 中位耗时 |
-|---|---|---|
-| Windows PowerShell 5.1 | `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` | 558 ms |
-| scoop 的 pwsh 7 | `…\scoop\apps\pwsh\current\pwsh.exe` | 606 ms |
-| scoop 的 shim | `…\scoop\shims\pwsh.exe` | 651 ms |
+   ```
+   %LOCALAPPDATA%\MirrorFastlane\gopeed-hook.ps1
+   ```
 
-推荐 5.1：系统自带、路径恒定、最快，不受包管理器状态影响。若坚持用 scoop 的 pwsh，填 `apps\pwsh\current\pwsh.exe` —— `current` 是 junction，升级后仍指向新版本；不要填 `shims\pwsh.exe`，那是多一层转发，慢 45 ms，且 scoop 重装时会重建。代价是：scoop 卸载、迁移盘符或 `current` 重建期间，IDM 的钩子会静默失败（IDM 只记一条 CreateProcess 错误）。
+   **路径首尾不要带双引号**（不要填 `"C:\...\gopeed-hook.ps1"`）。Gopeed 直接把输入框内容当文件路径做 `os.Stat`，带字面引号会报 `script file does not exist`，脚本一次都不会执行。填完用 `npm run check:gopeed` 自检。
 
-IDM 会对**每一次**下载完成都调用它，脚本靠任务文件区分：没有对应任务的（非 GitHub 下载）静默退出，不弹通知、不写记录。
+3. 建议关闭 Gopeed 内置的 GitHub 镜像：浏览器里由 mirror-fastlane 的 DNR 改写，Gopeed 收到的是镜像 URL，两边同时开不会叠加提速，只会让行为难判断。
+4. 从 IDM 迁移时，停用 IDM 浏览器扩展与「病毒检查」钩子：两者都会监听 `onDeterminingFilename` 抢占下载。Gopeed 扩展明确放行 `data:` / `blob:`，所以扩展写 `_mfl-tasks\*.task.json` 不会被它接管。
 
-失败回调再加 `-Status fail`。脚本读取本地文件、计算 SHA-256、把结果写入 `outbox.txt` 并弹通知；此外**默认向 `api.github.com` 发一次只读 GET 回源复核**（可用 `-NoNet` 完全关闭联网）。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件。
+`gopeed-hook.ps1` 把 Gopeed 注入的 `GOPEED_TASK_PATH` 传给 `hash-hook.ps1`，并把 Gopeed 下载根目录和该文件所在目录都纳入扫描。Gopeed 会对**每一次**下载完成都调用它，脚本靠任务文件区分：没有对应任务的（非 GitHub 下载）静默退出，不弹通知、不写记录。
 
-通知按以下顺序降级，任一成功即可：BurntToast 模块 → WinRT Toast（PowerShell 5.1）→ 托盘气泡。三者都不可用时静默跳过，不影响校验与 outbox 记录。
+Gopeed 浏览器扩展的 `onDeterminingFilename` 也可能把扩展用 `data:` URL 写的任务文件改名为「下载.json」落在下载根目录，而不是 `_mfl-tasks\<文件名>.task.json`。脚本对下载根目录顶层的 `*.json` 按内容识别（必须同时满足 `v=2` + `name` + GitHub 官方 `url`），校验完自动删除，绝不误删其它普通 JSON；若文件被改名后仍找不到，请用校验页手动校验。
+
+Gopeed 启动 `.ps1` 时直接调 `powershell -ExecutionPolicy Bypass -File ...`，没有隐藏窗口参数，所以每次完成会看到命令框闪一下，属正常现象。
+
+注意两个边界：
+
+- Gopeed 只在下载**成功**时触发脚本，失败不触发；想记录失败得靠 Gopeed 自身日志或 Webhook。若已授权扩展读取 `outbox.txt`，写了任务文件却 15 分钟没收到任何结果，弹窗会提示「未收到结果」并给出手动重跑 `hash-hook.ps1 -ScanRecent` 的方法；
+- Gopeed 的脚本环境变量不含原始 URL 与期望哈希，所以期望值仍由 mirror-fastlane 扩展写 `_mfl-tasks\*.task.json` 提供；直接把 GitHub 链接粘进 Gopeed 不会产生任务文件，请用校验页手动校验。
+
+**aria2 / Motrix 备选**：把 `hash-hook.ps1` 挂到「下载完成」回调（aria2 用 `--on-download-complete`，会把文件路径作为参数传入）；失败回调加 `-Status fail` 可记录下载失败。
+
+脚本读取本地文件、计算 SHA-256、把结果写入 `outbox.txt` 并弹通知；此外**默认向 `api.github.com` 发一次只读 GET 回源复核**（可用 `-NoNet` 完全关闭联网）。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件。
+
+脚本通知按以下顺序降级，任一成功即可：BurntToast 模块 → WinRT Toast（依次尝试 PowerShell 5.1 与 PowerShell 7 的 AUMID）→ 托盘气泡。三者都不可用时写一条日志提示检查 Windows 通知权限，不影响校验与 outbox 记录。Chrome / Edge 上更推荐在校验页授权一次 `outbox.txt`，由扩展自己弹通知，绕开 PowerShell 的通知权限问题。
 
 ## 回源凭据（可选，建议配）
 
@@ -220,17 +230,17 @@ IDM 会对**每一次**下载完成都调用它，脚本靠任务文件区分：
 | 优先级 | 来源 | 说明 |
 |---|---|---|
 | 1 | 凭据文件 | 与 `hash-hook.ps1` 同目录的 `auth.txt`，或启动时 `-TokenFile` 指定 |
-| 2 | 环境变量 `GITHUB_TOKEN` | 进程级 → 用户级 `HKCU\Environment` → 系统级 `HKLM`；后两级直接读注册表，**无需重启 IDM** |
+| 2 | 环境变量 `GITHUB_TOKEN` | 进程级 → 用户级 `HKCU\Environment` → 系统级 `HKLM`；后两级直接读注册表，**无需重启 Gopeed** |
 
-**最省事：不带任何参数运行。** 脚本先提示粘贴 PAT（不回显），随后自动跑完剩余全部步骤：写入 DPAPI 密文 → 收紧 ACL → 用 IDM 同款 `powershell.exe 5.1` 读回解密 → 带 token 打一次 `api.github.com/rate_limit` 验证认证生效 → 输出路径与状态。token 不进命令行、日志、`outbox.txt` 或通知。
+**最省事：不带任何参数运行。** 脚本先提示粘贴 PAT（不回显），随后自动跑完剩余全部步骤：写入 DPAPI 密文 → 收紧 ACL → 用 Gopeed 同款 `powershell.exe 5.1` 读回解密 → 带 token 打一次 `api.github.com/rate_limit` 验证认证生效 → 输出路径与状态。token 不进命令行、日志、`outbox.txt` 或通知。
 
 **脚本可以从任意目录运行**（下载文件夹、临时目录、U 盘都行）。因为 `hash-hook.ps1` 只读「自己同目录的 `auth.txt`」，工具按下面顺序决定凭据写到哪：
 
-1. IDM 注册表 `HKCU\Software\DownloadManager\VScannerParameters` 里 `-File` 指向的 `hash-hook.ps1` 所在目录 —— 权威来源，与脚本当前在哪无关；
-2. 没挂载 IDM 时退到 `%LOCALAPPDATA%\MirrorFastlane\`；
-3. 再没有就写到本脚本当前所在目录（便携模式），并提示「挂载 IDM 后重新运行一次」。
+1. Gopeed 配置文件里 `gopeed-hook.ps1` 所在目录 —— 权威来源，与脚本当前在哪无关；
+2. 没找到时退到 `%LOCALAPPDATA%\MirrorFastlane\`；
+3. 再没有就写到本脚本当前所在目录（便携模式），并提示用 `check-gopeed.ps1 -Install` 部署。
 
-自检还会比对「IDM hook 默认读取的 `auth.txt` 路径」与「本次实际写入路径」，不一致时直接警告，避免配完却读不到。
+自检还会比对「hook 默认读取的 `auth.txt` 路径」与「本次实际写入路径」，不一致时直接警告，避免配完却读不到。
 
 命令写法（`%VAR%` 是 CMD 语法，PowerShell 里要用 `$env:VAR`；用 `.cmd` 包装则两种 shell 通吃）：
 
@@ -251,12 +261,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<脚本所在目录>\set-ho
 
 安全说明：token 只进 `Authorization` 头，绝不写日志、`outbox.txt` 或通知；建议用无写权限 scope 的只读 PAT。DPAPI 密文绑定当前 Windows 用户，换用户或重装系统后需重新运行工具。
 
-这份配置存在 `HKCU\Software\DownloadManager` 的两个值里：`VScannerProgram`（解释器）与 `VScannerParameters`（参数）。随时可以自检：
+随时可以自检部署与凭据状态：
 
 ```powershell
-npm run check:idm
+npm run check:gopeed
 ```
 
-它会核对解释器是否存在、`-File` 指向的脚本是否存在、脚本哈希是否与基线一致、`[File]` 有没有被弄丢，并特别检查**值尾部有没有多余换行** —— 从聊天窗口复制路径时极易带上，而带换行的路径调用 CreateProcess 会直接 ENOENT，表现为「配置看着正常但钩子从不触发」。
+它会核对部署目录里的 `gopeed-hook.ps1` / `hash-hook.ps1` 是否与仓库一致、`hash-hook.ps1` 与基线是否一致、Gopeed 配置里是否包含脚本路径，以及凭据是否就绪。更新脚本时跑一次 `npm run check:gopeed:install` 覆盖过去即可。
 
-建议把脚本放在 `%LOCALAPPDATA%\MirrorFastlane\` 而不是仓库目录 —— 仓库移动或重新 clone 不影响挂载；更新脚本时覆盖过去，再跑一次 `check-integrity.ps1` 确认基线一致。
+建议把脚本放在 `%LOCALAPPDATA%\MirrorFastlane\` 而不是仓库目录 —— 仓库移动或重新 clone 不影响挂载。

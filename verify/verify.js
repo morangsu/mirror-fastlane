@@ -19,8 +19,9 @@ async function ensureApiPermission() {
   const origins = ['https://api.github.com/*'];
   let ok = false;
   try {
-    if (await ext.permissions.contains({ origins })) ok = true;
-    else ok = await ext.permissions.request({ origins });
+    // 不要先 contains 再 request：Firefox 只要在 request 之前 await 过，用户手势就丢了；
+    // 已授予时 request 会立即返回 true 且不弹窗，省掉预检没有副作用
+    ok = await ext.permissions.request({ origins });
   } catch (e) {
     dbg('perm', '校验页 api.github.com 授权异常', String(e && e.message ? e.message : e));
   }
@@ -36,18 +37,20 @@ async function getToken() {
 }
 
 $('fetchExpect').addEventListener('click', async () => {
-  // 允许直接粘贴 IDM / 下载项里显示的镜像地址，先还原成 GitHub 官方直链
+  // 同步检查地址后再申请权限：permissions.request 必须是点击回调里的第一个 await，
+  // 否则 Firefox 会丢手势、不弹授权框（与设置页的问题同源）
   const raw = $('releaseUrl').value.trim();
+  if (!raw) return setExpectHint('请先填地址', true);
+  if (!(await ensureApiPermission())) return setExpectHint('未获得 api.github.com 访问授权', true);
+  // 允许直接粘贴下载项里显示的镜像地址，先还原成 GitHub 官方直链
   const url = MFL.normalizeGitHubUrl(raw);
   dbg('ui', '校验页 → 取哈希', { url, restored: url !== raw });
-  if (!url) return setExpectHint('请先填地址', true);
   $('fetchExpect').disabled = true;
   setExpectHint('正在取…');
   try {
     const { enabled, token } = await getToken();
     dbg('verify', '哈希开关/Token', { enabled, hasToken: !!token });
     if (!enabled) throw new Error('请先在设置页开启「哈希校验」');
-    if (!(await ensureApiPermission())) throw new Error('未获得 api.github.com 访问授权');
     const r = await GHH.resolveExpected(url, token, MFL);
     expected = r.hash;
     $('expectHash').value = expected;
@@ -56,7 +59,7 @@ $('fetchExpect').addEventListener('click', async () => {
     $('expectInfo').style.display = 'grid';
     dbg('verify', '取到期望哈希', { hash: expected, name: r.name, source: r.source });
 
-    // 顺带登记一次校验任务。IDM 等下载器会把下载完全接走，浏览器既没有
+    // 顺带登记一次校验任务。下载器会把下载完全接走，浏览器既没有
     // 页面点击事件、也没有 downloads 事件，扩展无从感知；但只要在这里填过
     // 地址，本地脚本就能按文件名把落盘文件（含 foo_2.zip 这类副本）对回来。
     const reg = await send('hash-task', {
@@ -178,6 +181,7 @@ const TRUST_META = {
   pass: { text: '已回源复核', cls: 'tag ok', tip: '脚本重新问了 api.github.com，官方摘要与任务文件一致' },
   'pass-unverified': { text: '未复核', cls: 'tag warn', tip: '没能回源核对，只信了本地任务文件里的值' },
   conflict: { text: '来源冲突', cls: 'tag fail', tip: '任务文件里的哈希与 GitHub API 不一致，文件可能被改过' },
+  fail: { text: '哈希不符', cls: 'tag fail', tip: '本地文件哈希与期望值不一致，文件可能损坏或被篡改' },
   none: { text: '仅本地值', cls: 'tag muted', tip: '没拿到官方哈希，只算了本地值' },
 };
 
@@ -303,11 +307,24 @@ $('pickFile').addEventListener('click', async () => {
     await loadOutboxFile(fh);
     dbg('verify', 'outbox 读取成功', { rows: lastResults.length });
     toast('已读取 ' + fh.name);
+    await enableExtensionNotify();
+    send('poll-outbox').catch(() => {});
   } catch (e) {
     dbg('verify', 'outbox 读取失败', String(e && e.message ? e.message : e));
     toast('读取失败：' + (e && e.message ? e.message : e));
   }
 });
+
+/** 授权 outbox 后顺手申请扩展通知：让后台能直接弹窗，不再依赖 PowerShell 的通知权限 */
+async function enableExtensionNotify() {
+  if (!window.showOpenFilePicker) return;   // Firefox 没有 FSA，自动回流不可用
+  try {
+    if (await ext.permissions.contains({ permissions: ['notifications'] })) return;
+    await ext.permissions.request({ permissions: ['notifications'] });
+  } catch (e) {
+    dbg('perm', '扩展通知权限申请结果', String(e && e.message ? e.message : e));
+  }
+}
 
 $('pickDir').addEventListener('click', async () => {
   dbg('ui', '校验页 → 授权整个文件夹');
@@ -349,6 +366,8 @@ $('pickDir').addEventListener('click', async () => {
   dirHandle = handle;
   await loadOutbox();
   toast('文件夹已记录，可以查看脚本写入的校验结果了');
+  await enableExtensionNotify();
+  send('poll-outbox').catch(() => {});
 });
 
 $('reloadOutbox').addEventListener('click', async () => {
@@ -379,6 +398,7 @@ $('forgetDir').addEventListener('click', async () => {
   fileHandle = null;
   renderResults([]);
   toast('已忘记授权');
+  send('poll-outbox').catch(() => {});
 });
 
 $('resultBody').addEventListener('click', ev => {

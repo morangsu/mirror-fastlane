@@ -30,7 +30,11 @@ function Warn { param([string]$m) Write-Host "[!]  $m" -ForegroundColor Yellow }
 if (-not (Test-Path -LiteralPath $Target)) { Fail "找不到脚本: $Target"; exit 2 }
 
 $leaf = Split-Path -Leaf $Target
-$actual = (Get-FileHash -LiteralPath $Target -Algorithm SHA256).Hash.ToLower()
+$fs = [System.IO.File]::Open($Target, [System.IO.FileMode]::Open,
+    [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try { $actual = ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant() }
+finally { $sha.Dispose(); $fs.Dispose() }
 
 if ($Update) {
     $line = $actual + '  ' + $leaf

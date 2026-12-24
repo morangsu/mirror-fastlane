@@ -5,7 +5,7 @@
  * 运行： node tools/pack.mjs   （npm run store 会自动调用）
  */
 import { readFileSync, writeFileSync, readdirSync, statSync, mkdirSync, existsSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateRawSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
@@ -121,30 +121,10 @@ function commitHash() {
 }
 
 /* ------------------------------- 打包 ------------------------------- */
-mkdirSync(OUT, { recursive: true });
-const sha = commitHash();
-// zip comment 只写版本号：写 commit hash 会造成「提交 → 打包 → 哈希变 → 改文档 → 再提交」的循环依赖
-const comment = `mirror-fastlane ${VERSION}`;
-const info = { version: VERSION, commit: sha, generatedBy: 'node tools/pack.mjs', packages: [] };
-
-// 上架包：dist/<target> 根目录直接展开，不带外层文件夹
-for (const target of ['edge', 'firefox']) {
-  const src = join(ROOT, 'dist', target);
-  if (!existsSync(src)) throw new Error('缺少构建产物 ' + src + '，请先 npm run build');
-  const entries = collect(src, '');
-  const buf = makeZip(entries, comment);
-  const file = `mirror-fastlane-${target}-${VERSION}.zip`;
-  writeFileSync(join(OUT, file), buf);
-  const rec = { file, target, bytes: buf.length, sha256: sha256(buf), entries: entries.length };
-  info.packages.push(rec);
-  console.log(`[pack] ${file}  ${rec.bytes} B  ${entries.length} 个文件  sha256 ${rec.sha256}`);
-}
-
-// 源码包：只保留构建可复现所需的源码与说明，剔除一次性探针、商店内部话术与本地产物
-const srcPrefix = `mirror-fastlane-source-${VERSION}`;
-// rel 带 srcPrefix 前缀，判断前先剥掉，否则所有 ^xxx/ 规则都会失效
-const exclude = full => {
-  const rel = full.startsWith(srcPrefix + '/') ? full.slice(srcPrefix.length + 1) : full;
+// 源码包只保留构建可复现所需的源码与说明，剔除一次性探针、商店内部话术与本地产物。
+// 这份规则同时被 tools/verify-release.mjs 复用，避免打包与体检各写一份而漂移。
+export const isSourceExcluded = full => {
+  const rel = String(full).replace(/^mirror-fastlane-source-[^/]+\//, '');
   return /^dist\//.test(rel) || /^node_modules\//.test(rel) || /^\.git\//.test(rel) ||
     /^store\//.test(rel) || /^archive\//.test(rel) || /^docs\//.test(rel) || /^test\/probe-/.test(rel) ||
     /^test\/fs-capability\.mjs$/.test(rel) ||
@@ -153,13 +133,39 @@ const exclude = full => {
     /(^|\/)_mfl-tasks\//.test(rel) || /\.task\.json$/.test(rel) ||
     /(^|\/)\.env(\.|$)/.test(rel) || /\.tmp$/.test(rel);
 };
-const srcEntries = collect(ROOT, srcPrefix, exclude);
-const srcBuf = makeZip(srcEntries, comment);
-const srcFile = `${srcPrefix}.zip`;
-writeFileSync(join(OUT, srcFile), srcBuf);
-const srcRec = { file: srcFile, target: 'source', bytes: srcBuf.length, sha256: sha256(srcBuf), entries: srcEntries.length };
-info.packages.push(srcRec);
-console.log(`[pack] ${srcFile}  ${srcRec.bytes} B  ${srcEntries.length} 个文件  sha256 ${srcRec.sha256}`);
 
-writeFileSync(join(OUT, 'build-info.json'), JSON.stringify(info, null, 2) + '\n', 'utf8');
-console.log(`[pack] commit ${sha} → store/packages/build-info.json`);
+function runPack() {
+  mkdirSync(OUT, { recursive: true });
+  const sha = commitHash();
+  // zip comment 只写版本号：写 commit hash 会造成「提交 → 打包 → 哈希变 → 改文档 → 再提交」的循环依赖
+  const comment = `mirror-fastlane ${VERSION}`;
+  const info = { version: VERSION, commit: sha, generatedBy: 'node tools/pack.mjs', packages: [] };
+
+  // 上架包：dist/<target> 根目录直接展开，不带外层文件夹
+  for (const target of ['edge', 'firefox']) {
+    const src = join(ROOT, 'dist', target);
+    if (!existsSync(src)) throw new Error('缺少构建产物 ' + src + '，请先 npm run build');
+    const entries = collect(src, '');
+    const buf = makeZip(entries, comment);
+    const file = `mirror-fastlane-${target}-${VERSION}.zip`;
+    writeFileSync(join(OUT, file), buf);
+    const rec = { file, target, bytes: buf.length, sha256: sha256(buf), entries: entries.length };
+    info.packages.push(rec);
+    console.log(`[pack] ${file}  ${rec.bytes} B  ${entries.length} 个文件  sha256 ${rec.sha256}`);
+  }
+
+  const srcPrefix = `mirror-fastlane-source-${VERSION}`;
+  const srcEntries = collect(ROOT, srcPrefix, isSourceExcluded);
+  const srcBuf = makeZip(srcEntries, comment);
+  const srcFile = `${srcPrefix}.zip`;
+  writeFileSync(join(OUT, srcFile), srcBuf);
+  const srcRec = { file: srcFile, target: 'source', bytes: srcBuf.length, sha256: sha256(srcBuf), entries: srcEntries.length };
+  info.packages.push(srcRec);
+  console.log(`[pack] ${srcFile}  ${srcRec.bytes} B  ${srcEntries.length} 个文件  sha256 ${srcRec.sha256}`);
+
+  writeFileSync(join(OUT, 'build-info.json'), JSON.stringify(info, null, 2) + '\n', 'utf8');
+  console.log(`[pack] commit ${sha} → store/packages/build-info.json`);
+}
+
+const IS_MAIN = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (IS_MAIN) runPack();

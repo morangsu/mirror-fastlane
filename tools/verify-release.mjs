@@ -17,6 +17,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { inflateRawSync } from 'node:zlib';
 import { validateMirrorsFile } from './validate-mirrors.mjs';
+import { isSourceExcluded } from './pack.mjs';
 
 const HERE = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(HERE), '..');
@@ -155,16 +156,6 @@ function loadJson(relPath) {
 }
 const sha256 = buf => createHash('sha256').update(buf).digest('hex');
 
-/* 与 tools/pack.mjs 的 excluded() 等价（rel 已剥掉源码包外层前缀）。 */
-const SRC_EXCLUDE = r =>
-  /^dist\//.test(r) || /^node_modules\//.test(r) || /^\.git\//.test(r) ||
-  /^store\//.test(r) || /^archive\//.test(r) || /^docs\//.test(r) ||
-  /^test\/probe-/.test(r) || /^test\/fs-capability\.mjs$/.test(r) ||
-  /\.zip$/.test(r) || /\.log$/.test(r) ||
-  /(^|\/)auth\.txt$/.test(r) || /(^|\/)outbox\.txt$/.test(r) ||
-  /(^|\/)_mfl-tasks\//.test(r) || /\.task\.json$/.test(r) ||
-  /(^|\/)\.env(\.|$)/.test(r) || /\.tmp$/.test(r);
-
 /* ------------------------------- 主流程 ------------------------------- */
 console.log(`[verify-release] 根目录 ${ROOT}${skipPackages ? '  （skip-packages / CI 模式）' : ''}`);
 
@@ -259,7 +250,7 @@ if (!skipPackages) {
     const bad = [];
     for (const full of names) {
       const r = full.startsWith(prefix) ? full.slice(prefix.length) : full;
-      if (SRC_EXCLUDE(r)) bad.push(r);
+      if (isSourceExcluded(r)) bad.push(r);
     }
     return {
       ok: !bad.length,

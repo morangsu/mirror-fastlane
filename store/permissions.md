@@ -29,12 +29,13 @@ All of it lives in browser-local storage; nothing is uploaded, synced or shared.
 Used only for timing local housekeeping, never for background network work of its own:
 
 - when the user explicitly selects the "scheduled" probe mode, to trigger a speed test every N minutes (minimum 15);
-- a 5-minute tick that re-evaluates the active-hours boundary, so rewriting starts and stops on time instead of waiting for the next page load.
+- a 5-minute tick that re-evaluates the active-hours boundary, so rewriting starts and stops on time instead of waiting for the next page load;
+- a 1-minute outbox poll, created ONLY after the user explicitly authorizes a single outbox.txt file through the browser's file picker, to show hash-verification results in the popup and as a notification. Never scheduled by default.
 
 The default "on-demand" mode uses no timers at all.
 ```
 
-（401 字符）
+（约 650 字符）
 
 ### downloads justification
 
@@ -78,6 +79,14 @@ Optional host permission https://*/* is NOT granted at install. It is requested 
 
 （718 字符）
 
+### notifications justification（optional，如商店单列则填）
+
+```
+An OPTIONAL API permission, never requested at install. It is requested only when the user explicitly authorizes a local outbox.txt file on Chrome/Edge, so a new hash-verification result written by the companion local script can be shown as a browser notification. The notification contains only the filename and a pass/fail verdict; nothing is uploaded. Declining it leaves rewriting, hash verification and the popup status display fully functional.
+```
+
+（约 490 字符）
+
 ### Justification（Remote code = No 时）
 
 ```
@@ -111,14 +120,15 @@ The only remote data is an optional mirror list, which is parsed as JSON with a 
 
 - 单一用途：把 GitHub 下载链接改写到用户选定的镜像，并在页面上标明这次由谁服务。
 - storage：存本机设置、镜像列表与测速结果，不上传。
-- alarms：只用于定时测速与生效时段边界校正，默认模式不用定时器。
+- alarms：只用于定时测速、生效时段边界校正，以及用户明确授权 outbox.txt 后每分钟读取该结果文件；默认模式不用定时器。
 - downloads：仅写一个几十字节的校验任务文件到下载目录的 _mfl-tasks 子目录，不读不删用户下载，默认关闭。
+- notifications：可选，仅在用户授权 outbox.txt 时一并申请，用于把新校验结果弹成浏览器通知；拒绝不影响任何核心功能。
 - declarativeNetRequest：把匹配 GitHub release / 源码包格式的请求重定向到镜像，本地生成 1~2 条规则，不读请求体、不改响应。
 - 主机权限：github.com 用于插入徽章并让改写覆盖该域请求；codeload 用于源码包（默认关）；可选 `https://*/*` 逐域授权、仅用于测速，拒绝不影响改写。
 - 远程代码：无，全部代码在包内，远程清单只当 JSON 解析。
 
 ## 已知限制（主动申明，减少来回）
 
-- 不改写浏览器之外的请求（例如粘贴给 IDM 的原链）。
+- 不改写浏览器之外的请求（例如粘贴给独立下载器的原链）。
 - 镜像由第三方运营，扩展只负责选择与标注。
 - 单个请求只走一个镜像（DNR 无请求级回退），失效要等下一轮测速。

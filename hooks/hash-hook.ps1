@@ -10,14 +10,14 @@
 #      其中大部分是非 GitHub 的下载，不应该弹通知、也不该写记录。
 #      想"只算一下最新下载文件的哈希"时加 -ScanRecent。
 #
-# 下载目录可以自动探测（Chrome / Edge / Brave / Firefox / IDM / 系统下载文件夹），
-# 也可用 -DownloadDir 显式指定；下载文件允许位于下载目录的子文件夹（IDM 分类存放）。
+# 下载目录可以自动探测（Chrome / Edge / Brave / Firefox / 系统下载文件夹），
+# 也可用 -DownloadDir 指定，或用 -ExtraDir 追加下载器的目录；
+# 下载文件允许位于下载目录的子文件夹。
 #
 # 用法示例：
-#   IDM：选项 → 下载 → 病毒检查设置（用 [File] 传文件路径）
-#        pwsh -NoProfile -ExecutionPolicy Bypass -File "C:\path\hash-hook.ps1" "[File]"
-#   IDM 失败回调：同上，末尾加 -Status fail
-#   aria2：--on-download-complete="C:\path\hash-hook.ps1"（会把文件路径作为参数传入）
+#   Gopeed 2.0：设置 → 高级 → 开发者 → 脚本执行，填 hooks\gopeed-hook.ps1
+#       （包装脚本会把 GOPEED_TASK_PATH 传给本脚本，并追加 Gopeed 下载目录）
+#   aria2 / Motrix：--on-download-complete="C:\path\hash-hook.ps1"（文件路径作为参数传入）
 #
 # 回源凭据（可选，用来避开 GitHub 匿名 API 的 60 次/小时限额）：
 #   优先级 1) 凭据文件：默认与本脚本同目录的 auth.txt，可用 -TokenFile 指定；
@@ -47,6 +47,7 @@ param(
 
     [string]$Outbox = '',
     [string]$DownloadDir = '',
+    [string]$ExtraDir = '',
     [string]$TaskDir = '',
     [string]$TokenFile = '',
     [ValidateSet('auto', 'ok', 'fail')]
@@ -167,26 +168,6 @@ function Get-FirefoxDownloadDirs {
     }
 }
 
-function Get-IdmDownloadDir {
-    # IDM 默认目录存在 LocalPathW，是 UTF-16 的字节数组
-    foreach ($key in 'HKCU:\Software\DownloadManager', 'HKLM:\SOFTWARE\WOW6432Node\DownloadManager') {
-        if (-not (Test-Path -LiteralPath $key)) { continue }
-        $props = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
-        if (-not $props) { continue }
-        foreach ($name in 'LocalPathW', 'LocalPath') {
-            if ($props.PSObject.Properties.Name -notcontains $name) { continue }
-            $val = $props.$name
-            if ($val -is [byte[]]) {
-                $s = -join ($val | Where-Object { $_ -ne 0 } | ForEach-Object { [char]$_ })
-                if ($s) { return $s }
-            } elseif ($val) {
-                return [string]$val
-            }
-        }
-    }
-    return $null
-}
-
 function Get-ShellDownloadDir {
     $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders'
     $guid = '{374DE290-123F-4565-9164-39C4925E467B}'
@@ -222,10 +203,13 @@ function Resolve-RealPath {
 
 function Resolve-DownloadDirs {
     # 显式参数优先；否则自动探测。返回去重后的候选目录列表。
+    # 顺序很重要：Resolve-OutboxPath 用第一个目录放 outbox.txt，
+    # 因此浏览器下载目录（任务文件所在处）必须排在 -ExtraDir 之前。
     $list = New-Object System.Collections.Generic.List[string]
 
-    if ($DownloadDir) {
-        foreach ($d in ($DownloadDir -split '[,;]')) {
+    foreach ($spec in @($DownloadDir, $ExtraDir)) {
+        if (-not $spec) { continue }
+        foreach ($d in ($spec -split '[,;]')) {
             $d = $d.Trim().Trim('"')
             if (-not $d) { continue }
             if (Test-IsDir $d) {
@@ -234,23 +218,17 @@ function Resolve-DownloadDirs {
                 Write-Log "跳过不存在的目录: $d"
             }
         }
-        if ($list.Count -gt 0) { return $list }
     }
 
-    Write-Log '未指定下载目录，自动探测…'
-    Get-ChromiumDownloadDirs -Into $list
-    Get-FirefoxDownloadDirs -Into $list
-
-    $idm = Get-IdmDownloadDir
-    if ($idm -and (Test-IsDir $idm) -and -not $list.Contains($idm)) {
-        $list.Add($idm)
-        Write-Log "IDM 默认目录: $idm"
-    }
-
-    $shell = Get-ShellDownloadDir
-    if ($shell -and -not $list.Contains($shell)) {
-        $list.Add($shell)
-        Write-Log "系统下载文件夹: $shell"
+    if ($list.Count -eq 0) {
+        Write-Log '未指定下载目录，自动探测…'
+        Get-ChromiumDownloadDirs -Into $list
+        Get-FirefoxDownloadDirs -Into $list
+        $shell = Get-ShellDownloadDir
+        if ($shell -and -not $list.Contains($shell)) {
+            $list.Add($shell)
+            Write-Log "系统下载文件夹: $shell"
+        }
     }
 
     # 解析符号链接并去重：Downloads 常被重定向到其他盘，与浏览器配置指向同一处
@@ -266,6 +244,15 @@ function Resolve-DownloadDirs {
 
 #region 任务文件
 
+function Test-TaskShape {
+    # 任务文件按内容认，不靠文件名：部分下载器扩展的 onDeterminingFilename 会把
+    # 扩展用 data: URL 写的任务文件改名成「下载.json」，落在下载根目录。
+    # 必须同时满足 v=2 + name + GitHub 官方 url，才不会误读用户自己的 JSON。
+    param($Obj)
+    if (-not $Obj) { return $false }
+    return ($Obj.v -eq 2 -and [string]$Obj.name -and [string]$Obj.url -match '^https://github\.com/')
+}
+
 function Get-TaskFiles {
     param([System.Collections.Generic.List[string]]$Dirs)
 
@@ -273,16 +260,25 @@ function Get-TaskFiles {
     $seen = @{}
 
     $scan = @()
-    foreach ($d in $Dirs) { $scan += (Join-Path $d $TaskFolderName) }
-    if ($TaskDir) { $scan += $TaskDir }
+    foreach ($d in $Dirs) {
+        $scan += [pscustomobject]@{ Dir = (Join-Path $d $TaskFolderName); Root = $d; TopOnly = $false }
+        # 下载根目录顶层：只认内容符合任务格式的 .json
+        $scan += [pscustomobject]@{ Dir = $d; Root = $d; TopOnly = $true }
+    }
+    if ($TaskDir) {
+        $scan += [pscustomobject]@{ Dir = $TaskDir; Root = (Split-Path -Parent $TaskDir); TopOnly = $false }
+    }
 
-    foreach ($td in $scan) {
+    foreach ($s in $scan) {
+        $td = $s.Dir
         if (-not (Test-IsDir $td)) { continue }
-        foreach ($f in (Get-ChildItem -LiteralPath $td -Filter '*.task.json' -File -ErrorAction SilentlyContinue)) {
+        $filter = if ($s.TopOnly) { '*.json' } else { '*.task.json' }
+        foreach ($f in (Get-ChildItem -LiteralPath $td -Filter $filter -File -ErrorAction SilentlyContinue)) {
             if ($seen.ContainsKey($f.FullName)) { continue }
+            $j = Read-TaskFile $f.FullName
+            if (-not (Test-TaskShape $j)) { continue }
             $seen[$f.FullName] = $true
-            $root = Split-Path -Parent $td
-            $files.Add([pscustomobject]@{ File = $f; Root = $root })
+            $files.Add([pscustomobject]@{ File = $f; Root = $s.Root; Task = $j })
         }
     }
     return $files
@@ -307,10 +303,11 @@ function Remove-TaskFile {
 #region 文件查找
 
 function Find-FileByName {
-    # 按文件名在若干目录里递归查找（IDM 分类子文件夹也能覆盖）
+    # 按文件名在若干目录里递归查找（下载器分类子文件夹也能覆盖）
     param([string[]]$Dirs, [string]$Name)
 
-    $pattern = [System.Management.Automation.WildcardPattern]::Escape($Name)
+    # Get-ChildItem -Filter 用文件系统通配符（* ? [ ]），不是 PowerShell 的反引号转义
+    $pattern = [regex]::Replace([string]$Name, '([*?\[\]])', '[$1]')
 
     foreach ($dir in $Dirs) {
         if (-not (Test-IsDir $dir)) { continue }
@@ -334,43 +331,30 @@ function Get-CanonicalName {
     return ($base + $ext).ToLowerInvariant()
 }
 
-function Get-NameVariants {
-    # 下载器的重名规则不止一种：
-    #   IDM / aria2 常用  foo_2.zip、foo-2.zip
-    #   部分浏览器用    foo (2).zip
-    # 官方资产名本身可能带 _2，所以这里不改写原名，只在"原名对不上"时多给一个候选。
-    param([string]$Name)
-    $set = New-Object System.Collections.Generic.List[string]
-    if (-not $Name) { return $set.ToArray() }
-
-    $canon = Get-CanonicalName $Name
-    if ($canon -and -not $set.Contains($canon)) { $set.Add($canon) }
-
-    $base = [System.IO.Path]::GetFileNameWithoutExtension($canon)
-    $ext = [System.IO.Path]::GetExtension($canon)
-    $stripped = [regex]::Replace($base, '[_-]\d+$', '')
-    if ($stripped -ne $base) {
-        $alt = ($stripped + $ext).ToLowerInvariant()
-        if (-not $set.Contains($alt)) { $set.Add($alt) }
-    }
-    return $set.ToArray()
-}
-
 function Test-NameMatch {
-    # 任务名 ↔ 下载文件名：原名精确匹配优先，副本后缀作为兜底
+    # 任务名 ↔ 下载文件名：原名（规范化副本编号）优先。
+    # 只在任务原名本身不带 _2 / -3 这类后缀时，才把文件名多出的下载器副本后缀归一，
+    # 避免官方资产名就叫 app_2.zip 时被误配到同目录下的 app.zip。
     param([string]$TaskName, [string]$FileName)
-    $a = @(Get-NameVariants $TaskName)
-    foreach ($v in @(Get-NameVariants $FileName)) {
-        if ($a -contains $v) { return $true }
-    }
-    return $false
+    $a = Get-CanonicalName $TaskName
+    $b = Get-CanonicalName $FileName
+    if (-not $a -or -not $b) { return $false }
+    if ($a -eq $b) { return $true }
+
+    $taskBase = [System.IO.Path]::GetFileNameWithoutExtension($a)
+    if ($taskBase -match '[_-]\d+$') { return $false }
+
+    $fileBase = [System.IO.Path]::GetFileNameWithoutExtension($b)
+    $fileExt  = [System.IO.Path]::GetExtension($b)
+    $stripped = ([regex]::Replace($fileBase, '[_-]\d+$', '') + $fileExt).ToLowerInvariant()
+    return ($a -eq $stripped)
 }
 
 function Find-DownloadedFile {
     <#
         找某个任务对应的下载文件，能处理重复下载的两种情况：
           · 覆盖同名文件        → 原文件名，但修改时间更新
-          · 下载器自动重命名    → "名字 (1).扩展名"、"名字 (2).扩展名" …（IDM 就是这种）
+          · 下载器自动重命名    → "名字 (1).扩展名"、"名字 (2).扩展名" …
         判据：文件名匹配（含副本编号）且修改时间不早于任务创建时间。
     #>
     param([string[]]$Dirs, [string]$Name, [long]$TaskTs)
@@ -426,13 +410,18 @@ function Clear-StaleTasks {
     $cut = (Get-Date).AddDays(-$Days)
     $removed = 0
     foreach ($d in $Dirs) {
+        $cands = @()
         $td = Join-Path $d $TaskFolderName
-        if (-not (Test-IsDir $td)) { continue }
-        Get-ChildItem -LiteralPath $td -Filter '*.task.json' -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.LastWriteTime -lt $cut } |
-            ForEach-Object {
-                try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop; $removed++ } catch { }
-            }
+        if (Test-IsDir $td) {
+            $cands += Get-ChildItem -LiteralPath $td -Filter '*.task.json' -File -ErrorAction SilentlyContinue
+        }
+        $cands += Get-ChildItem -LiteralPath $d -Filter '*.json' -File -ErrorAction SilentlyContinue
+        foreach ($f in $cands) {
+            if ($f.LastWriteTime -ge $cut) { continue }
+            # 根目录的普通 .json 必须先确认是任务文件，绝不误删用户自己的文件
+            if ($f.DirectoryName -eq $d -and -not (Test-TaskShape (Read-TaskFile $f.FullName))) { continue }
+            try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop; $removed++ } catch { }
+        }
     }
     if ($removed -gt 0) { Write-Log "清理了 $removed 个过期任务文件" }
 }
@@ -477,7 +466,7 @@ function Show-ResultNotify {
         } catch { }
     }
 
-    # 2) WinRT Toast（Windows PowerShell 5.1 上通常可用）
+    # 2) WinRT Toast（5.1 与 PowerShell 7 的 AUMID 不同，逐个尝试）
     try {
         [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
         $template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(
@@ -486,9 +475,16 @@ function Show-ResultNotify {
         $texts.Item(0).AppendChild($template.CreateTextNode($Title)) | Out-Null
         $texts.Item(1).AppendChild($template.CreateTextNode($Body)) | Out-Null
         $toast = [Windows.UI.Notifications.ToastNotification]::new($template)
-        $aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
-        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
-        return $true
+        $aumids = @(
+            '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe',
+            '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\Microsoft.PowerShell\pwsh.exe'
+        )
+        foreach ($aumid in $aumids) {
+            try {
+                [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
+                return $true
+            } catch { }
+        }
     } catch { }
 
     # 3) 托盘气泡
@@ -511,6 +507,7 @@ function Show-ResultNotify {
         return $true
     } catch { }
 
+    Write-Log '系统通知未发出（三种后端均失败）：请在 Windows 设置 → 系统 → 通知中允许 PowerShell，或安装 BurntToast 模块'
     return $false
 }
 
@@ -586,9 +583,19 @@ function Trim-Outbox {
 #region 校验
 
 function Get-FileSha256 {
+    # 用 .NET 计算，不依赖 Get-FileHash：下载器通过 CreateProcess 启动 PowerShell 时
+    # 环境可能没有 PSModulePath，这时 cmdlet 会报「无法将 Get-FileHash 识别为 cmdlet」。
     param([string]$Target)
-    try { return (Get-FileHash -LiteralPath $Target -Algorithm SHA256 -ErrorAction Stop).Hash.ToLower() }
-    catch { return $null }
+    try {
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $fs = [System.IO.File]::Open($Target, [System.IO.FileMode]::Open,
+                [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant()
+            } finally { $fs.Dispose() }
+        } finally { $sha.Dispose() }
+    } catch { return $null }
 }
 
 #region 回源复核：任务文件里的哈希是不是真的来自 GitHub
@@ -880,15 +887,22 @@ function Invoke-Verify {
         }
     } catch { }
 
-    # 第 5 段告诉扩展：这次通过是"回源复核过"还是"只信了本地文件"
+    # 第 5 段告诉扩展：这次通过是"回源复核过"还是"只信了本地文件"，
+    # 失败也要写明 fail / conflict，否则 outbox 里看不出哈希不符（曾把失败写成 ok 且无标记）
     $trustTag = switch ($trust.Verdict) {
         'pass' { 'pass' }
         'pass-unverified' { 'pass-unverified' }
         'conflict' { 'conflict' }
+        'fail' { 'fail' }
         'none' { 'none' }
         default { '' }
     }
-    Write-OutboxLine -OutboxPath $OutboxPath -FilePath $FilePath -Hash $actual -State 'ok' -Trust $trustTag
+    $state = switch ($trust.Verdict) {
+        'fail' { 'fail' }
+        'conflict' { 'conflict' }
+        default { 'ok' }
+    }
+    Write-OutboxLine -OutboxPath $OutboxPath -FilePath $FilePath -Hash $actual -State $state -Trust $trustTag
 
     $src = if ($ExpectedSource) { $ExpectedSource } else { '公告值' }
     if ($trust.Verdict -eq 'none') {
@@ -953,7 +967,7 @@ try {
         $hasTask = $false
         if ($leaf) {
             foreach ($t in (Get-TaskFiles -Dirs $dirs)) {
-                $j = Read-TaskFile $t.File.FullName
+                $j = $t.Task
                 if ($j -and $j.name -and (Test-NameMatch -TaskName $j.name -FileName $leaf)) { $hasTask = $true; break }
             }
         }
@@ -970,7 +984,7 @@ try {
         exit 0
     }
 
-    # 2) 显式传入路径（aria2 / Motrix 风格）
+    # 2) 显式传入路径（Gopeed / aria2 / Motrix 风格）
     $explicit = $Arg2
     if (-not $explicit -and $Arg0 -and (Test-Path -LiteralPath $Arg0)) { $explicit = $Arg0 }
 
@@ -985,7 +999,7 @@ try {
         $expSize = [long]0
         $taskHit = $false
         foreach ($t in (Get-TaskFiles -Dirs $dirs)) {
-            $j = Read-TaskFile $t.File.FullName
+            $j = $t.Task
             # 下载器会把重名文件改叫 "名字 (1).zip" / "名字_2.zip"，任务里记的是原名，
             # 所以要同时接受几种副本命名（Test-NameMatch 里原名精确匹配优先）。
             if ($j -and $j.name -and (Test-NameMatch -TaskName $j.name -FileName $leaf)) {
@@ -1025,7 +1039,7 @@ try {
     $handled = 0
     $pending = 0
     foreach ($t in (Get-TaskFiles -Dirs $dirs)) {
-        $task = Read-TaskFile $t.File.FullName
+        $task = $t.Task
         if (-not $task -or -not $task.name) { Remove-TaskFile $t.File.FullName; continue }
 
         $name = [string]$task.name

@@ -13,13 +13,42 @@ function dotClass(s) {
   return 'dot on';
 }
 
-function render(s) {
+function renderVerify(h) {
+  const el = $('verify');
+  if (!h || !h.outboxReady) {
+    el.textContent = '未授权读取';
+    el.className = 'val muted';
+    return;
+  }
+  if (h.pending) {
+    el.textContent = '未收到结果';
+    el.className = 'val fail';
+    return;
+  }
+  const st = h.verifyStatus;
+  const lt = h.lastTask;
+  if (lt && lt.at && (!st || st.ts < lt.at - 60000)) {
+    el.textContent = '等待本次校验…';
+    el.className = 'val warn';
+    return;
+  }
+  if (!st) {
+    el.textContent = '暂无记录';
+    el.className = 'val muted';
+    return;
+  }
+  el.textContent = st.label + ' · ' + MFL.relativeTime(st.ts);
+  el.className = 'val ' + (st.tone === 'ok' ? 'ok' : st.tone === 'fail' ? 'fail' : 'warn');
+}
+
+function render(s, h) {
   $('dot').className = dotClass(s);
   $('best').textContent = (s.ruleInfo && s.ruleInfo.best)
     ? s.ruleInfo.best.name + ' · ' + MFL.formatKbps(bestKbps(s))
     : '未启用';
   $('rules').textContent = String((s.ruleInfo && s.ruleInfo.count) || 0);
   $('probe').textContent = MFL.relativeTime(s.lastProbe);
+  renderVerify(h);
 
   const enabled = !!s.settings.enabled;
   $('enabled').checked = enabled;
@@ -30,6 +59,12 @@ function render(s) {
   if (noPerm) hints.push(noPerm + ' 个镜像尚未授权访问，去设置页授权');
   if (!s.mirrors.some(m => m.enabled && m.healthy)) hints.push('没有可用镜像，下载将走主站');
   if (s.settings.probeMode === 'ondemand') hints.push('探测模式：仅按需（打开 GitHub 页面时）');
+  if (h && h.pending) hints.push('上次下载 15 分钟未收到校验结果，可手动重跑 hash-hook.ps1 -ScanRecent');
+  else if (h && !h.outboxReady) hints.push('在校验页授权 outbox.txt 可自动显示校验结果并弹通知');
+  else if (h && h.verifyStatus && (h.verifyStatus.trust === 'fail' || h.verifyStatus.trust === 'conflict')
+    && (!h.lastTask || !h.lastTask.at || h.verifyStatus.ts >= h.lastTask.at - 60000)) {
+    hints.push('校验未通过，建议点「换镜像」后重新下载');
+  }
   $('hint').textContent = hints.join('；');
 }
 
@@ -41,8 +76,11 @@ function bestKbps(s) {
 }
 
 async function refresh() {
-  const s = await ext.runtime.sendMessage({ type: 'get-state' });
-  if (s && s.settings) render(s);
+  const [s, h] = await Promise.all([
+    ext.runtime.sendMessage({ type: 'get-state' }),
+    ext.runtime.sendMessage({ type: 'hash-state' }).catch(() => null),
+  ]);
+  if (s && s.settings) render(s, h);
 }
 
 $('enabled').addEventListener('change', async e => {

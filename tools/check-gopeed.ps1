@@ -1,0 +1,289 @@
+﻿# 检查 Gopeed 2.0 的完成脚本配置是否仍然有效
+#
+# 检查项：
+#   1) 已部署目录（默认 %LOCALAPPDATA%\MirrorFastlane）里的 gopeed-hook.ps1 / hash-hook.ps1
+#      与仓库版本一致，且 hash-hook.ps1 与基线一致；
+#   2) 若找到 Gopeed 配置文件，核对脚本执行开关与 gopeed-hook.ps1 路径；
+#   3) 回源凭据状态（auth.txt / GITHUB_TOKEN）；
+#   4) 链路闭环：outbox.txt 最近记录时间、滞留任务文件。
+#
+# 用法：
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1 -Install
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1 -Config "<gopeed.json 路径>"
+# 退出码：0 正常 / 1 有问题 / 2 未部署
+
+[CmdletBinding()]
+param(
+    [switch]$Install,
+    [string]$Config = '',
+    [string]$DeployDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+
+function Say  { param([string]$m) Write-Host $m }
+function Ok   { param([string]$m) Write-Host "[OK] $m"   -ForegroundColor Green }
+function Bad  { param([string]$m) Write-Host "[X]  $m"   -ForegroundColor Red }
+function Warn { param([string]$m) Write-Host "[!]  $m"   -ForegroundColor Yellow }
+
+function Get-Sha256 {
+    param([string]$Path)
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant() }
+    finally { $sha.Dispose(); $fs.Dispose() }
+}
+
+function Get-BadgerConfig {
+    # Gopeed 2.0 把配置存在 BadgerDB（gopeed.db）里，以纯 JSON 文本落盘。
+    # 只读共享打开，从末尾往前找最后一个完整的 config JSON（最新一次保存）。
+    param([string]$Path)
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+            [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $ms = New-Object System.IO.MemoryStream
+        try { $fs.CopyTo($ms) } finally { $fs.Dispose() }
+        $txt = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+        $ms.Dispose()
+        $starts = [regex]::Matches($txt, [regex]::Escape('{"downloadDir"'))
+        for ($k = $starts.Count - 1; $k -ge 0; $k--) {
+            $i = $starts[$k].Index
+            $depth = 0; $inStr = $false; $esc = $false; $end = -1
+            for ($p = $i; $p -lt $txt.Length; $p++) {
+                $c = $txt[$p]
+                if ($inStr) {
+                    if ($esc) { $esc = $false }
+                    elseif ($c -eq '\') { $esc = $true }
+                    elseif ($c -eq '"') { $inStr = $false }
+                } else {
+                    if ($c -eq '"') { $inStr = $true }
+                    elseif ($c -eq '{') { $depth++ }
+                    elseif ($c -eq '}') {
+                        $depth--
+                        if ($depth -eq 0) { $end = $p + 1; break }
+                    }
+                }
+            }
+            if ($end -gt 0) {
+                try { return ($txt.Substring($i, $end - $i) | ConvertFrom-Json) } catch { }
+            }
+        }
+    } catch { }
+    return $null
+}
+
+function Find-GopeedStore {
+    # 返回找到的配置文件路径（gopeed.json 或 gopeed.db）
+    $cands = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @(
+        (Join-Path $env:APPDATA 'Gopeed\gopeed.json'),
+        (Join-Path $env:LOCALAPPDATA 'Gopeed\gopeed.json'),
+        (Join-Path $env:USERPROFILE '.gopeed\gopeed.json'),
+        (Join-Path $env:USERPROFILE '.gopeed\storage\gopeed.db')
+    )) { $cands.Add($p) }
+
+    # scoop 安装：storage 是指向 persist 目录的链接，gopeed.db 在其中
+    try {
+        $proc = Get-Process -Name 'gopeed' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path } | Select-Object -First 1
+        $bases = @()
+        if ($proc) { $bases += (Split-Path -Parent $proc.Path) }
+        $bases += @("$env:USERPROFILE\scoop\apps\gopeed\current", 'D:\scoop\apps\gopeed\current')
+        foreach ($b in ($bases | Select-Object -Unique)) {
+            $cands.Add((Join-Path $b 'gopeed.json'))
+            $cands.Add((Join-Path $b 'storage\gopeed.db'))
+            $link = Join-Path $b 'storage'
+            try {
+                $tgt = (Get-Item -LiteralPath $link -ErrorAction Stop).Target
+                if ($tgt) { $cands.Add((Join-Path $tgt 'gopeed.db')) }
+            } catch { }
+        }
+    } catch { }
+    foreach ($p in ($cands | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+    }
+    return $null
+}
+
+$repoDir = Split-Path -Parent $PSScriptRoot
+$hooksDir = Join-Path $repoDir 'hooks'
+if (-not $DeployDir) { $DeployDir = Join-Path $env:LOCALAPPDATA 'MirrorFastlane' }
+
+$files = @('gopeed-hook.ps1', 'hash-hook.ps1', 'hash-hook.sha256', 'set-hook-token.ps1', 'set-hook-token.cmd')
+$srcDir = if (Test-Path -LiteralPath (Join-Path $hooksDir 'gopeed-hook.ps1')) { $hooksDir } else { $DeployDir }
+
+if ($Install) {
+    if (-not (Test-Path -LiteralPath $DeployDir)) {
+        New-Item -ItemType Directory -Path $DeployDir -Force | Out-Null
+    }
+    foreach ($f in $files) {
+        $src = Join-Path $srcDir $f
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            Copy-Item -LiteralPath $src -Destination (Join-Path $DeployDir $f) -Force
+            Ok "已部署 $f → $DeployDir"
+        } else {
+            Bad "找不到源文件: $src"
+            exit 1
+        }
+    }
+    Say ''
+    Say '下一步：Gopeed → 设置 → 高级 → 开发者 → 脚本执行 → 开启并添加'
+    Say "  $(Join-Path $DeployDir 'gopeed-hook.ps1')"
+    exit 0
+}
+
+Say ''
+Say "部署目录   $DeployDir"
+$fail = 0
+
+foreach ($f in $files) {
+    $dst = Join-Path $DeployDir $f
+    $src = Join-Path $srcDir $f
+    if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
+        Bad "未部署 $f（运行本脚本 -Install 部署）"
+        $fail++
+    } elseif ((Test-Path -LiteralPath $src -PathType Leaf) -and ((Get-Sha256 $src) -ne (Get-Sha256 $dst))) {
+        Bad "$f 与仓库版本不同，请运行 -Install 更新"
+        $fail++
+    } else {
+        Ok "$f 存在且与仓库一致"
+    }
+}
+
+# 基线核对
+$hook = Join-Path $DeployDir 'hash-hook.ps1'
+$sum = Join-Path $DeployDir 'hash-hook.sha256'
+if ((Test-Path -LiteralPath $hook) -and (Test-Path -LiteralPath $sum)) {
+    $base = (((Get-Content -LiteralPath $sum -TotalCount 1).Trim() -split '\s+')[0]).ToLower()
+    $real = Get-Sha256 $hook
+    if ($base -eq $real) { Ok "hash-hook.ps1 哈希与基线一致（$($real.Substring(0,12))…）" }
+    else { Bad "hash-hook.ps1 哈希与基线不一致：基线 $($base.Substring(0,12))… / 实际 $($real.Substring(0,12))…"; $fail++ }
+}
+
+# Gopeed 配置检查：找不到配置文件只给提示，不算配置错误
+$cfg = $null
+$cfgPath = if ($Config) { $Config } else { Find-GopeedStore }
+if ($cfgPath -and (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
+    Say "配置文件   $cfgPath"
+    $cfg = if ($cfgPath -like '*.db') { Get-BadgerConfig $cfgPath } else {
+        try { [System.IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json } catch { $null }
+    }
+    if (-not $cfg) {
+        Warn '配置文件存在但未能解析；请确认 Gopeed 已正常保存过设置'
+    } else {
+        if ($cfg.downloadDir) { Say "下载目录   $($cfg.downloadDir)" }
+        $scriptCfg = $cfg.script
+        if (-not $scriptCfg -or -not $scriptCfg.enable) {
+            Bad '脚本执行未开启：Gopeed → 设置 → 高级 → 开发者 → 脚本执行 → 开启'
+            $fail++
+        } else {
+            Ok '脚本执行已开启'
+        }
+        $paths = @()
+        if ($scriptCfg -and $scriptCfg.paths) { $paths = @($scriptCfg.paths) }
+        $wanted = Join-Path $DeployDir 'gopeed-hook.ps1'
+        $found = $false
+        foreach ($p in $paths) {
+            $sp = [string]$p
+            if ($sp -match 'gopeed-hook\.ps1') {
+                $found = $true
+                if ($sp.StartsWith('"') -or $sp.EndsWith('"')) {
+                    Bad "脚本路径首尾带字面双引号：Gopeed 会报 script file does not exist，必须在设置里去掉引号后保存"
+                    Say "   当前：$sp"
+                    Say "   应为：$wanted"
+                    $fail++
+                } elseif ($sp -ne $wanted) {
+                    Warn "脚本路径与部署目录不同：$sp（期望 $wanted）"
+                } else {
+                    Ok "脚本路径正确：$sp"
+                }
+            }
+        }
+        if (-not $found) {
+            Bad '配置里没有 gopeed-hook.ps1：请在 Gopeed → 设置 → 高级 → 开发者 → 脚本执行 中添加'
+            $fail++
+        }
+        if ($cfg.githubMirror -and $cfg.githubMirror.enabled) {
+            Warn 'Gopeed 内置 GitHub 镜像仍开启：浏览器里已由 mirror-fastlane DNR 改写，建议关闭以免行为混乱'
+        } else {
+            Ok 'Gopeed 内置 GitHub 镜像已关闭'
+        }
+    }
+} else {
+    Warn '未找到 Gopeed 配置文件（可用 -Config 指定）；请确认脚本执行已开启'
+}
+
+# 回源凭据状态
+$auth = Join-Path $DeployDir 'auth.txt'
+if (Test-Path -LiteralPath $auth -PathType Leaf) {
+    $first = ([System.IO.File]::ReadAllLines($auth, [System.Text.Encoding]::UTF8) |
+        Where-Object { $_.Trim() -and -not $_.Trim().StartsWith('#') } | Select-Object -First 1)
+    $fmt = if ($first -and $first.Trim().StartsWith('dpapi:')) { 'DPAPI 密文' } else { '明文' }
+    Ok "回源凭据文件存在（$fmt，优先使用）"
+} else {
+    Warn '没有回源凭据文件 auth.txt'
+}
+$hits = @()
+foreach ($scope in @('Process', 'User', 'Machine')) {
+    try {
+        $v = [string][Environment]::GetEnvironmentVariable('GITHUB_TOKEN', $scope)
+        if ($v -and $v.Trim()) { $hits += "$scope($($v.Trim().Length) 字符)" }
+    } catch { }
+}
+if ($hits.Count) { Ok "GITHUB_TOKEN 已配置：$($hits -join ', ')" }
+else { Warn 'GITHUB_TOKEN 未配置；匿名回源按出口 IP 限 60 次/小时，可能降级为 pass-unverified' }
+if (-not (Test-Path -LiteralPath $auth -PathType Leaf) -and -not $hits.Count) {
+    Say '   配置：运行同目录 set-hook-token.cmd，按提示粘贴 PAT 即可自动完成写入与自检'
+}
+
+# 链路闭环自检：配置全绿不代表脚本真的跑通，看 outbox 有没有近期记录
+$dirs = @()
+if ($cfg -and $cfg.downloadDir) {
+    $dl = ([string]$cfg.downloadDir).Trim().Trim('"')
+    if ($dl) { $dirs += $dl }
+}
+$dirs += $DeployDir
+$outbox = $null
+$taskDir = $null
+foreach ($d in ($dirs | Select-Object -Unique)) {
+    foreach ($cand in @((Join-Path $d '_mfl-tasks\outbox.txt'), (Join-Path $d 'outbox.txt'))) {
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { $outbox = $cand; $taskDir = Split-Path -Parent $cand; break }
+    }
+    if ($outbox) { break }
+}
+if ($outbox) {
+    $lines = @(Get-Content -LiteralPath $outbox -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
+    $lastTs = [long]0
+    if ($lines.Count) {
+        $parts = $lines[-1].Split('|')
+        if ($parts.Count -ge 4) {
+            [void][long]::TryParse($parts[3], [ref]$lastTs)
+            if ($lastTs -gt 0 -and $lastTs -lt 1000000000000) { $lastTs *= 1000 }
+        }
+    }
+    if ($lastTs -gt 0) {
+        $ageDays = [math]::Round(((Get-Date) - [DateTimeOffset]::FromUnixTimeMilliseconds($lastTs).LocalDateTime).TotalDays, 1)
+        if ($ageDays -le 7) { Ok "校验链路已跑通：最近记录 $ageDays 天前" }
+        else { Warn "最近一次校验记录在 $ageDays 天前，建议下载一个 GitHub 文件验证链路" }
+        Say "   outbox：$outbox"
+    } else {
+        Warn "outbox.txt 存在但没有可解析的记录：$outbox"
+    }
+    if ($taskDir -and (Test-Path -LiteralPath $taskDir -PathType Container)) {
+        $cut = (Get-Date).AddDays(-7)
+        $stale = @(Get-ChildItem -LiteralPath $taskDir -Filter '*.task.json' -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -lt $cut })
+        if ($stale.Count) {
+            Warn "有 $($stale.Count) 个超过 7 天的滞留任务文件（Gopeed 失败不触发脚本，属已知边界）"
+        }
+    }
+} else {
+    Warn '尚未发现 outbox.txt：脚本可能从未被成功触发，建议下载一个 GitHub 文件验证链路'
+}
+
+Say ''
+if ($fail -eq 0) { Say '结论：Gopeed 脚本部署与基线有效。' -ForegroundColor Green; exit 0 }
+Say '结论：配置有问题，按上面红字修。' -ForegroundColor Red
+exit 1

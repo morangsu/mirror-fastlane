@@ -77,10 +77,19 @@ function New-TaskFile {
     return $Ts
 }
 
+function Get-Sha256 {
+    param([string]$Path)
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return ([System.BitConverter]::ToString($sha.ComputeHash($fs)) -replace '-', '').ToLowerInvariant() }
+    finally { $sha.Dispose(); $fs.Dispose() }
+}
+
 function New-File {
     param([string]$Path, [string]$Content)
     Set-Content -LiteralPath $Path -Value $Content -NoNewline
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLower()
+    return (Get-Sha256 $Path)
 }
 
 function Invoke-Hook {
@@ -128,6 +137,8 @@ try {
     New-TaskFile $d 'pkg.zip' ('0' * 64) | Out-Null
     $r = Invoke-Hook $d
     Test-Eq '仍写一条记录' ($r.Lines.Count) 1
+    Test-Ok 'outbox 明确标注 fail（不再误记成通过）' ($r.Lines[0] -match '\|fail$') $r.Lines[0]
+    Test-Ok 'outbox 状态段也为 fail' ($r.Lines[0] -match '\|fail\|\d+\|fail$') $r.Lines[0]
     Test-Ok '任务文件被清理' (-not (Test-Path (Join-Path $d '_mfl-tasks\pkg.zip.task.json')))
 
     # ---------------------------------------------------------------- 3
@@ -153,20 +164,22 @@ try {
     Test-Ok '用的是新文件的哈希' ($r.Lines[0].Contains($hNew)) $r.Lines[0]
 
     # ---------------------------------------------------------------- 4b
-    Write-Host "`n4b. IDM 的下划线副本命名 (foo_2.zip)"
+    Write-Host "`n4b. 下载器的下划线副本命名 (foo_2.zip)"
     $d = New-Case 'c4b'
     $old = Join-Path $d 'Archives\pkg.zip'
     New-File $old 'OLD version' | Out-Null
     (Get-Item -LiteralPath $old).LastWriteTime = (Get-Date).AddHours(-1)
     $copy = Join-Path $d 'Programs\pkg_2.zip'
-    $h2 = New-File $copy 'NEW version by IDM'
+    $h2 = New-File $copy 'NEW version by downloader'
     New-TaskFile $d 'pkg.zip' $h2 | Out-Null
 
     Test-Ok '名称匹配：原名' (Test-NameMatch -TaskName 'pkg.zip' -FileName 'pkg.zip')
-    Test-Ok '名称匹配：IDM _2' (Test-NameMatch -TaskName 'pkg.zip' -FileName 'pkg_2.zip')
+    Test-Ok '名称匹配：_2 副本' (Test-NameMatch -TaskName 'pkg.zip' -FileName 'pkg_2.zip')
     Test-Ok '名称匹配：浏览器 (1)' (Test-NameMatch -TaskName 'pkg.zip' -FileName 'pkg (1).zip')
     Test-Ok '名称匹配：短横线 -3' (Test-NameMatch -TaskName 'pkg.zip' -FileName 'pkg-3.zip')
     Test-Ok '名称匹配：无关文件不匹配' (-not (Test-NameMatch -TaskName 'pkg.zip' -FileName 'other.zip'))
+    Test-Ok '名称匹配：原名带 _2 不误配到无后缀文件' (-not (Test-NameMatch -TaskName 'app_2.zip' -FileName 'app.zip'))
+    Test-Ok '名称匹配：原名带 _2 精确匹配仍通过' (Test-NameMatch -TaskName 'app_2.zip' -FileName 'app_2.zip')
 
     $r = Invoke-Hook $d -FilePath $copy -NoNet
     Test-Eq '显式路径命中 _2 副本，写一条记录' ($r.Lines.Count) 1
@@ -183,7 +196,7 @@ try {
     }
     $latest = Join-Path $d 'Archives\pkg (2).zip'
     (Get-Item -LiteralPath $latest).LastWriteTime = Get-Date
-    $hl = (Get-FileHash -LiteralPath $latest -Algorithm SHA256).Hash.ToLower()
+    $hl = Get-Sha256 $latest
     New-TaskFile $d 'pkg.zip' $hl | Out-Null
     $r = Invoke-Hook $d
     Test-Ok '选中编号最大的副本' ($r.Lines.Count -eq 1 -and $r.Lines[0] -match 'pkg \(2\)\.zip') ($r.Lines -join '|')
@@ -296,6 +309,24 @@ try {
     Test-Ok '结论标注为"仅凭任务文件"' ($r.Output -match '仅凭任务文件通过') $r.Output
     Test-Ok '注明了未复核的原因' ($r.Output -match 'NoNet') $r.Output
     Test-Ok 'outbox 带 pass-unverified 标记' ($r.Lines[0] -match '\|pass-unverified$') $r.Lines[0]
+
+    # --------------------------------------------------------------- 14b
+    Write-Host "`n14b. 来源冲突也必须写进 outbox"
+    $d = New-Case 'c14b'
+    $p = Join-Path $d 'Archives\pkg.zip'
+    New-File $p 'payload-conflict' | Out-Null
+    $out = Join-Path $d '_mfl-tasks\outbox.txt'
+    $remote = New-TrustResult 'ok' -Digest ('a' * 64) -Size 100
+    $savedNoNotify = $NoNotify
+    $NoNotify = $true
+    try {
+        Invoke-Verify -FilePath $p -Expected ('b' * 64) -ExpectedSource 'digest' `
+            -DisplayName 'pkg.zip' -OutboxPath $out -TaskFile '' -Remote $remote -ExpectedSize 100 | Out-Null
+    } finally { $NoNotify = $savedNoNotify }
+    $clines = @(Get-Content -LiteralPath $out)
+    Test-Eq '写一条记录' ($clines.Count) 1
+    Test-Ok 'outbox 标注 conflict' ($clines[0] -match '\|conflict$') $clines[0]
+    Test-Ok 'outbox 状态段也为 conflict' ($clines[0] -match '\|conflict\|\d+\|conflict$') $clines[0]
 
     # --------------------------------------------------------------- 15
     Write-Host "`n15. 字节数锚点能发现同名不同物"
@@ -482,6 +513,59 @@ try {
         $script:DefaultTokenFile = $origDefault
         $NoNet = $true
     }
+
+    # --------------------------------------------------------------- 21
+    Write-Host "`n21. Gopeed 完成脚本桥接（GOPEED_TASK_PATH → hash-hook.ps1）"
+    $d21 = New-Case 'c21'
+    $browse21 = Join-Path $d21 'browser'
+    $gopeed21 = Join-Path $d21 'gopeed'
+    New-Item -ItemType Directory -Path (Join-Path $browse21 '_mfl-tasks') -Force | Out-Null
+    New-Item -ItemType Directory -Path $gopeed21 -Force | Out-Null
+    $file21 = Join-Path $gopeed21 'gopeed.zip'
+    $h21 = New-File $file21 'gopeed payload'
+    New-TaskFile $browse21 'gopeed.zip' $h21 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $browse21 'unrelated.json'), '{"hello":"world"}', $utf8)
+
+    Copy-Item -LiteralPath $script:hookPath -Destination (Join-Path $d21 'hash-hook.ps1') -Force
+    $bridge21 = Join-Path $d21 'gopeed-hook.ps1'
+    Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $script:hookPath) 'gopeed-hook.ps1') -Destination $bridge21 -Force
+
+    $env:GOPEED_EVENT = 'DOWNLOAD_DONE'
+    $env:GOPEED_TASK_ID = 'test-task-1'
+    $env:GOPEED_TASK_NAME = 'gopeed.zip'
+    $env:GOPEED_TASK_PATH = $file21
+    try {
+        & $bridge21 -DownloadDir $browse21 -NoNet -NoNotify -Quiet *>&1 | Out-Null
+        $out21 = Join-Path $browse21 '_mfl-tasks\outbox.txt'
+        [string[]]$lines21 = if ([System.IO.File]::Exists($out21)) { @(Get-Content -LiteralPath $out21) } else { @() }
+        Test-Eq 'Gopeed 桥接写一条记录' ($lines21.Count) 1
+        Test-Ok '结果与本地哈希一致' ($lines21.Count -eq 1 -and $lines21[0].TrimEnd() -match '\|pass-unverified$') ($lines21 -join '|')
+        Test-Ok '用完删除任务文件' (-not [System.IO.File]::Exists((Join-Path $browse21 '_mfl-tasks\gopeed.zip.task.json')))
+        Test-Ok '不误删无关 JSON' ([System.IO.File]::Exists((Join-Path $browse21 'unrelated.json')))
+        Test-Ok '不把下载根目录普通 JSON 当任务' (-not ($lines21 -match 'unrelated\.json'))
+    } finally {
+        Remove-Item Env:GOPEED_EVENT, Env:GOPEED_TASK_ID, Env:GOPEED_TASK_NAME, Env:GOPEED_TASK_PATH -ErrorAction SilentlyContinue
+    }
+
+    # --------------------------------------------------------------- 22
+    Write-Host "`n22. 下载器把任务文件改名为「下载.json」时仍按内容识别"
+    $d22 = New-Case 'c22'
+    $sub22 = Join-Path $d22 'Apk'
+    New-Item -ItemType Directory -Path $sub22 -Force | Out-Null
+    $f22 = Join-Path $sub22 'renamed.apk'
+    $h22 = New-File $f22 'renamed task payload'
+    $t22 = [ordered]@{
+        v = 2; name = 'renamed.apk'; url = 'https://github.com/o/r/releases/download/v1/renamed.apk'
+        expected = $h22; source = 'digest'; ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+        sourceKind = 'api-digest'; repo = 'o/r'; tag = 'v1'; assetId = 0; size = 0
+    }
+    [System.IO.File]::WriteAllText((Join-Path $d22 '下载.json'), ($t22 | ConvertTo-Json -Compress), $utf8)
+    [System.IO.File]::WriteAllText((Join-Path $d22 'unrelated.json'), '{"hello":"world"}', $utf8)
+    $r22 = Invoke-Hook $d22 -NoNet -ShowLog
+    Test-Eq '识别改名后的任务并写一条' ($r22.Lines.Count) 1
+    Test-Ok '结果与本地哈希一致' ($r22.Lines.Count -eq 1 -and $r22.Lines[0].TrimEnd() -match '\|pass-unverified$') ($r22.Lines -join '|')
+    Test-Ok '用完删除改名后的任务文件' (-not [System.IO.File]::Exists((Join-Path $d22 '下载.json')))
+    Test-Ok '不误删无关 JSON' ([System.IO.File]::Exists((Join-Path $d22 'unrelated.json')))
 } finally {
     # 用 .NET API 删自己的临时目录，避免经过 Remove-Item 的删除钩子
     try {
