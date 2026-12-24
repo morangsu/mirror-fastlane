@@ -23,19 +23,19 @@ node build.mjs          # 产出 dist/edge、dist/firefox、dist/debug（debug �
 
 ```bash
 npm test                       # 全套（build + 下面 8 组）
-node test/run-tests.mjs        # 纯逻辑 + 清单完整性 + 合规扫描 + 发布防呆（278 项）
-node test/debug-log-test.mjs   # 调试日志并发写入与脱敏（4 项）
-node test/content-state-test.mjs # 内容脚本状态刷新（7 项）
-node test/refresh-mirrors-test.mjs # 清单刷新脚本：精选保留 / 整段覆盖 / 空源拒绝（30 项）
+node test/run-tests.mjs        # 纯逻辑 + 清单完整性 + 合规扫描 + 发布防呆（291 项）
+node test/debug-log-test.mjs   # 调试日志并发写入与脱敏（7 项）
+node test/content-state-test.mjs # 内容脚本状态刷新（30 项）
+node test/refresh-mirrors-test.mjs # 清单刷新脚本：精选保留 / 整段覆盖 / 空源拒绝（10 项）
 node test/browser-smoke.mjs    # 真浏览器加载扩展，校验规则/设置页/校验页（42 项）
-node test/redirect-check.mjs   # 端到端：github 链接确实被 302 到镜像（10 项）
-node test/taskfile-e2e.mjs     # 端到端：扩展写出的校验任务文件内容正确（18 项）
-node test/run-ps-tests.mjs     # 脚本逻辑（79 项断言，自动找 pwsh / powershell）
+node test/redirect-check.mjs   # 端到端：github 链接确实被 302 到镜像（18 项）
+node test/taskfile-e2e.mjs     # 端到端：扩展写出的校验任务文件内容正确
+node test/run-ps-tests.mjs     # 脚本逻辑（95 项断言，自动找 pwsh / powershell）
 node test/verify-release-test.mjs # 发版体检自身的回归（8 项，纯临时目录）
 npx --yes web-ext lint --source-dir dist/firefox   # Firefox 上架前静态检查
 ```
 
-单元测试 278 项、脚本测试 79 项，其余 119 项（debug 日志 4 + 内容脚本 7 + 清单刷新 30 + 冒烟 42 + 改写 10 + 任务文件 18 + 发版体检 8），合计 **476 项**。
+单元测试 291 项、脚本测试 95 项，其余 115 项（debug 日志 7 + 内容脚本 30 + 清单刷新 10 + 冒烟 42 + 改写 18 + 发版体检 8），合计 **501 项**，另有一次任务文件端到端检查。
 
 `test/run-ps-tests.mjs` 会自动找 `pwsh` 或 `powershell`，在临时目录里跑完全部用例：
 
@@ -83,8 +83,8 @@ npm run store       # build + logo + 截图 + 打包，一步生成 store/packag
 npm run pack        # 只重新打包（不重拍截图）
 
 # 也可手工打包（不依赖脚本自带的 zip 实现）：
-Compress-Archive -Path dist\edge\*    -DestinationPath mirror-fastlane-edge-1.4.12.zip -Force
-Compress-Archive -Path dist\firefox\* -DestinationPath mirror-fastlane-firefox-1.4.12.zip -Force
+Compress-Archive -Path dist\edge\*    -DestinationPath mirror-fastlane-edge-1.4.13.zip -Force
+Compress-Archive -Path dist\firefox\* -DestinationPath mirror-fastlane-firefox-1.4.13.zip -Force
 ```
 
 发布顺序是 **提交 → 重新 pack（只刷新 `build-info.json` 里的 commit）→ 打 tag**；顺序反了 tag 会指向上一个提交。

@@ -92,6 +92,7 @@ node build.mjs   # 产出 dist/edge、dist/firefox
 | `host_permissions`（github.com / codeload.github.com） | 改写目标与发起方 |
 | 可选的镜像域名授权 | 逐个域名按需申请，安装时不索取 |
 | 可选的 `webRequest` | 默认不申请；开启 raw 加速时在点击当下申请，只看 URL 与状态码 |
+| 可选的 `notifications` | 默认不申请；仅在你授权读取 `outbox.txt` 时一并申请，用于把新的哈希校验结论弹成浏览器通知；拒绝不影响核心功能 |
 
 ## 更多
 
