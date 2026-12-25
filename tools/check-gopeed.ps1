@@ -176,34 +176,33 @@ if ($cfgPath -and (Test-Path -LiteralPath $cfgPath -PathType Leaf)) {
         if ($cfg.downloadDir) { Say "下载目录   $($cfg.downloadDir)" }
         $scriptCfg = $cfg.script
         if (-not $scriptCfg -or -not $scriptCfg.enable) {
-            Bad '脚本执行未开启：Gopeed → 设置 → 高级 → 开发者 → 脚本执行 → 开启'
-            $fail++
+            Ok '脚本执行已关闭（推荐：由 Webhook 监听隐藏调度 hash-hook，无命令框）'
         } else {
-            Ok '脚本执行已开启'
-        }
-        $paths = @()
-        if ($scriptCfg -and $scriptCfg.paths) { $paths = @($scriptCfg.paths) }
-        $wanted = Join-Path $DeployDir 'gopeed-hook.ps1'
-        $found = $false
-        foreach ($p in $paths) {
-            $sp = [string]$p
-            if ($sp -match 'gopeed-hook\.ps1') {
-                $found = $true
-                if ($sp.StartsWith('"') -or $sp.EndsWith('"')) {
-                    Bad "脚本路径首尾带字面双引号：Gopeed 会报 script file does not exist，必须在设置里去掉引号后保存"
-                    Say "   当前：$sp"
-                    Say "   应为：$wanted"
-                    $fail++
-                } elseif ($sp -ne $wanted) {
-                    Warn "脚本路径与部署目录不同：$sp（期望 $wanted）"
-                } else {
-                    Ok "脚本路径正确：$sp"
+            Warn '脚本执行仍开启：每次下载完成会闪一下命令框；Webhook 接管后可关闭'
+            $paths = @()
+            if ($scriptCfg.paths) { $paths = @($scriptCfg.paths) }
+            $wanted = Join-Path $DeployDir 'gopeed-hook.ps1'
+            $found = $false
+            foreach ($p in $paths) {
+                $sp = [string]$p
+                if ($sp -match 'gopeed-hook\.ps1') {
+                    $found = $true
+                    if ($sp.StartsWith('"') -or $sp.EndsWith('"')) {
+                        Bad "脚本路径首尾带字面双引号：Gopeed 会报 script file does not exist，必须在设置里去掉引号后保存"
+                        Say "   当前：$sp"
+                        Say "   应为：$wanted"
+                        $fail++
+                    } elseif ($sp -ne $wanted) {
+                        Warn "脚本路径与部署目录不同：$sp（期望 $wanted）"
+                    } else {
+                        Ok "脚本路径正确：$sp"
+                    }
                 }
             }
-        }
-        if (-not $found) {
-            Bad '配置里没有 gopeed-hook.ps1：请在 Gopeed → 设置 → 高级 → 开发者 → 脚本执行 中添加'
-            $fail++
+            if (-not $found) {
+                Bad '配置里没有 gopeed-hook.ps1：请在 Gopeed → 设置 → 高级 → 开发者 → 脚本执行 中添加'
+                $fail++
+            }
         }
         if ($cfg.githubMirror -and $cfg.githubMirror.enabled) {
             Warn 'Gopeed 内置 GitHub 镜像仍开启：浏览器里已由 mirror-fastlane DNR 改写，建议关闭以免行为混乱'
@@ -276,12 +275,75 @@ if ($outbox) {
         $stale = @(Get-ChildItem -LiteralPath $taskDir -Filter '*.task.json' -File -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt $cut })
         if ($stale.Count) {
-            Warn "有 $($stale.Count) 个超过 7 天的滞留任务文件（Gopeed 失败不触发脚本，属已知边界）"
+            Warn "有 $($stale.Count) 个超过 7 天的滞留任务文件（多为取消下载或 Webhook 未开启）"
         }
     }
 } else {
     Warn '尚未发现 outbox.txt：脚本可能从未被成功触发，建议下载一个 GitHub 文件验证链路'
 }
+
+# Webhook 闭环自检（原生 Mirror Fastlane exe；Node 监听为旧版回退）
+$exe = Join-Path $DeployDir 'mirror-fastlane.exe'
+$listener = Join-Path $DeployDir 'webhook-listener.mjs'
+if ($cfg -and $cfg.webhook) {
+    $whEnable = [bool]$cfg.webhook.enable
+    $urls = @($cfg.webhook.urls)
+    $hasUrl = $false
+    foreach ($u in $urls) { if ([string]$u -match '127\.0\.0\.1:19317') { $hasUrl = $true } }
+    if ($whEnable -and $hasUrl) { Ok 'Webhook 已开启且指向本地监听 19317' }
+    else { Bad 'Webhook 未开启或未指向 http://127.0.0.1:19317：下载校验与失败闭环都依赖它'; $fail++ }
+}
+if (Test-Path -LiteralPath $exe -PathType Leaf) {
+    Ok 'mirror-fastlane.exe 已部署（原生无窗口监听）'
+    $mflCfg = Join-Path $DeployDir 'config.json'
+    if (Test-Path -LiteralPath $mflCfg -PathType Leaf) {
+        try {
+            $mc = [System.IO.File]::ReadAllText($mflCfg) | ConvertFrom-Json
+            $sec = [string]$mc.client_secret
+            $tok = [string]$mc.api_token
+            if ($sec.Trim().Length -ge 16) { Ok '扩展通信密钥已配置' }
+            else { Bad 'config.json 缺少 client_secret：运行 tools\install-mirror-fastlane.ps1'; $fail++ }
+            if ($tok.StartsWith('dpapi:')) { Ok 'Gopeed API 令牌已 DPAPI 加密' }
+            elseif ($tok.Length -ge 8) { Warn 'Gopeed API 令牌为明文：运行 tools\install-mirror-fastlane.ps1 转为 DPAPI' }
+            else { Bad 'config.json 未配置 Gopeed API 令牌'; $fail++ }
+            if ($sec.Trim().Length -ge 16) {
+                try {
+                    $r = Invoke-RestMethod -Uri 'http://127.0.0.1:19317/status' -Headers @{ 'X-MFL-Client' = $sec } -TimeoutSec 2
+                    if ($r.ready) { Ok '本机服务鉴权通过且直连就绪' }
+                    else { Warn '本机服务未就绪（检查 Gopeed 令牌或重启）' }
+                } catch { Warn '本机服务 /status 鉴权探测失败（服务未启动或密钥不匹配）' }
+            }
+        } catch { Warn 'config.json 解析失败' }
+    } else {
+        Warn '未找到 config.json：运行 tools\install-mirror-fastlane.ps1'
+    }
+    $stateFile = Join-Path $DeployDir 'webhook-state.json'
+    if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+        try {
+            $st = [System.IO.File]::ReadAllText($stateFile) | ConvertFrom-Json
+            $bad = @($st.mirrors.PSObject.Properties |
+                Where-Object { $_.Value.failures -gt 0 } |
+                Sort-Object { $_.Value.failures } -Descending)
+            if ($bad.Count) {
+                $top = ($bad | Select-Object -First 3 | ForEach-Object { "$($_.Name) x$($_.Value.failures)" }) -join ', '
+                Say "真实失败镜像：$top"
+            } else { Ok '镜像失败统计：无近期失败' }
+        } catch { }
+    }
+} elseif (Test-Path -LiteralPath $listener -PathType Leaf) {
+    Warn '仍在使用旧版 Node 监听；运行 tools\install-mirror-fastlane.ps1 切换到原生 exe'
+} else {
+    Warn '未部署本地监听（运行 tools\install-mirror-fastlane.ps1）'
+}
+$alive = $false
+try {
+    $c = New-Object System.Net.Sockets.TcpClient
+    $ar = $c.BeginConnect('127.0.0.1', 19317, $null, $null)
+    $alive = $ar.AsyncWaitHandle.WaitOne(300, $false) -and $c.Connected
+    $c.Close()
+} catch { }
+if ($alive) { Ok '本地 Webhook 监听 127.0.0.1:19317 正在运行' }
+else { Warn '本地 Webhook 监听未运行：运行 tools\install-mirror-fastlane.ps1' }
 
 Say ''
 if ($fail -eq 0) { Say '结论：Gopeed 脚本部署与基线有效。' -ForegroundColor Green; exit 0 }

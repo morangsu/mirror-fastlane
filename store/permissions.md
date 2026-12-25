@@ -16,12 +16,12 @@ It does nothing beyond that: it does not proxy browsing or change the user's IP,
 ### storage justification
 
 ```
-Stores the extension's own configuration and measurement state on the user's device: on/off switch, probe mode and interval, optional active-hours window, optional hash-verification flags and a user-supplied read-only GitHub token, the mirror list (built-in plus any mirrors the user added), and the last measured speed/latency per mirror.
+Stores the extension's own configuration and measurement state on the user's device: on/off switch, probe mode and interval, optional active-hours window, optional hash-verification flags and a user-supplied read-only GitHub token, a locally generated shared secret used only to authenticate to the optional local companion service, the mirror list (built-in plus any mirrors the user added), and the last measured speed/latency per mirror.
 
 All of it lives in browser-local storage; nothing is uploaded, synced or shared. Without this permission the extension would forget the user's configuration and mirror ranking on every restart, and the "one click to enable" flow could not work.
 ```
 
-（585 字符）
+（约 700 字符）
 
 ### alarms justification
 
@@ -30,24 +30,22 @@ Used only for timing local housekeeping, never for background network work of it
 
 - when the user explicitly selects the "scheduled" probe mode, to trigger a speed test every N minutes (minimum 15);
 - a 5-minute tick that re-evaluates the active-hours boundary, so rewriting starts and stops on time instead of waiting for the next page load;
-- a 1-minute outbox poll, created ONLY after the user explicitly authorizes a single outbox.txt file through the browser's file picker, to show hash-verification results in the popup and as a notification. Never scheduled by default.
+- a 1-minute loopback result poll (`http://127.0.0.1:19317/result`), created ONLY when the user's local Mirror Fastlane companion service is reachable, to show hash-verification results in the popup and as a notification. Never scheduled by default.
 
 The default "on-demand" mode uses no timers at all.
 ```
 
-（约 650 字符）
+（约 620 字符）
 
 ### downloads justification
 
 ```
-Used for one narrow thing: writing a verification task file.
+Used only to observe download lifecycle events (`downloads.onChanged`).
 
-When the user enables the optional hash-verification feature and clicks a GitHub download, the extension saves a few-dozen-byte JSON file (filename, expected SHA-256, repository, tag, asset id) into a dedicated "_mfl-tasks" subfolder of the browser's download directory. A companion local script, which the user installs separately, reads that file after the download finishes and compares the hash.
-
-The extension never reads, lists, moves or deletes the user's downloads. The feature is off by default. The same permission is also used to observe `downloads.onChanged`: an interrupted download (excluding user cancellation / browser shutdown) lowers that mirror's health score so the next request goes to a different mirror. No download content is ever read.
+The extension never reads, lists, moves or deletes the user's downloads. An interrupted download (excluding user cancellation / browser shutdown) lowers that mirror's health score so the next request goes to a different mirror. No download content is ever read, and no task file is written to the download directory: GitHub downloads are handed directly to the user-installed local companion service over loopback, which creates the download in Gopeed and verifies its SHA-256.
 ```
 
-（616 字符）
+（约 500 字符）
 
 ### declarativeNetRequest justification
 
@@ -82,7 +80,7 @@ Optional host permission https://*/* is NOT granted at install. It is requested 
 ### notifications justification（optional，如商店单列则填）
 
 ```
-An OPTIONAL API permission, never requested at install. It is requested only when the user explicitly authorizes a local outbox.txt file on Chrome/Edge, so a new hash-verification result written by the companion local script can be shown as a browser notification. The notification contains only the filename and a pass/fail verdict; nothing is uploaded. Declining it leaves rewriting, hash verification and the popup status display fully functional.
+An OPTIONAL API permission, never requested at install. It can be granted so a new hash-verification result from the user-installed local companion service is shown as a browser notification. The notification contains only the filename and a pass/fail verdict; nothing is uploaded. Declining it leaves rewriting, hash verification and the popup status display fully functional.
 ```
 
 （约 490 字符）
@@ -113,16 +111,19 @@ The only remote data is an optional mirror list, which is parsed as JSON with a 
 |---|---|---|---|
 | 打开 GitHub 页面 + 用户开启测速 | 用户添加/内置的镜像域 | 固定测试资产地址的 Range 请求 | 否 |
 | 用户开启哈希校验后点下载 | `https://api.github.com` | 仓库/release 路径，只读 GET | 否（可选 Token 仅发往此处） |
+| 用户开启直连后点下载 | `http://127.0.0.1:19317/dispatch` | 镜像 URL、文件名、期望哈希与资产锚点，附本机生成的共享密钥头 | 否（Gopeed API 令牌不进入浏览器） |
+| 本机服务产生新校验结果 | `http://127.0.0.1:19317/result` | 只读 GET（`since` 时间戳） | 否 |
 | 用户开启远程清单并手动获取 | 用户自填 URL | 只读 GET | 否 |
-| 本地脚本回源复核（可选） | `https://api.github.com` | 资产 id，只读 GET | 否 |
+| 本地服务回源复核（可选） | `https://api.github.com` | 资产 id，只读 GET | 否 |
 
 ## 参考：中文版（自查用，不必贴进表单）
 
 - 单一用途：把 GitHub 下载链接改写到用户选定的镜像，并在页面上标明这次由谁服务。
-- storage：存本机设置、镜像列表与测速结果，不上传。
-- alarms：只用于定时测速、生效时段边界校正，以及用户明确授权 outbox.txt 后每分钟读取该结果文件；默认模式不用定时器。
-- downloads：仅写一个几十字节的校验任务文件到下载目录的 _mfl-tasks 子目录，不读不删用户下载，默认关闭。
-- notifications：可选，仅在用户授权 outbox.txt 时一并申请，用于把新校验结果弹成浏览器通知；拒绝不影响任何核心功能。
+- storage：存本机设置、镜像列表、测速结果与本机服务共享密钥，不上传。
+- alarms：只用于定时测速、生效时段边界校正，以及接通本机服务后每分钟轮询校验结果；默认模式不用定时器。
+- downloads：仅监听下载中断用于镜像降权，不写任务文件、不读不删用户下载。
+- host_permissions 含 `http://127.0.0.1:19317/*`：仅与用户本机 Mirror Fastlane 服务通信（传递下载意图与读取校验结果），不联网上传，Gopeed API 令牌不进入浏览器。
+- notifications：可选，用于把新校验结果弹成浏览器通知；拒绝不影响任何核心功能。
 - declarativeNetRequest：把匹配 GitHub release / 源码包格式的请求重定向到镜像，本地生成 1~2 条规则，不读请求体、不改响应。
 - 主机权限：github.com 用于插入徽章并让改写覆盖该域请求；codeload 用于源码包（默认关）；可选 `https://*/*` 逐域授权、仅用于测速，拒绝不影响改写。
 - 远程代码：无，全部代码在包内，远程清单只当 JSON 解析。

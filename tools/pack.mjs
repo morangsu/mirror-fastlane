@@ -126,6 +126,7 @@ function commitHash() {
 export const isSourceExcluded = full => {
   const rel = String(full).replace(/^mirror-fastlane-source-[^/]+\//, '');
   return /^dist\//.test(rel) || /^node_modules\//.test(rel) || /^\.git\//.test(rel) ||
+    /^tools\/mirror-fastlane\/target\//.test(rel) ||
     /^store\//.test(rel) || /^archive\//.test(rel) || /^docs\//.test(rel) || /^test\/probe-/.test(rel) ||
     /^test\/fs-capability\.mjs$/.test(rel) ||
     /\.zip$/.test(rel) || /\.log$/.test(rel) ||
@@ -162,6 +163,18 @@ function runPack() {
   const srcRec = { file: srcFile, target: 'source', bytes: srcBuf.length, sha256: sha256(srcBuf), entries: srcEntries.length };
   info.packages.push(srcRec);
   console.log(`[pack] ${srcFile}  ${srcRec.bytes} B  ${srcEntries.length} 个文件  sha256 ${srcRec.sha256}`);
+
+  // 预编译本机服务（可选资产）：用户无需安装 Rust 工具链即可部署
+  const exeSrc = join(ROOT, 'tools', 'mirror-fastlane', 'target', 'release', 'mirror-fastlane.exe');
+  if (existsSync(exeSrc)) {
+    const exeBuf = readFileSync(exeSrc);
+    const exeFile = `mirror-fastlane-service-${VERSION}.exe`;
+    writeFileSync(join(OUT, exeFile), exeBuf);
+    info.serviceExe = { file: exeFile, bytes: exeBuf.length, sha256: sha256(exeBuf) };
+    console.log(`[pack] ${exeFile}  ${exeBuf.length} B  sha256 ${info.serviceExe.sha256}`);
+  } else {
+    console.log('[pack] 未找到预编译 mirror-fastlane.exe，跳过 serviceExe 资产');
+  }
 
   writeFileSync(join(OUT, 'build-info.json'), JSON.stringify(info, null, 2) + '\n', 'utf8');
   console.log(`[pack] commit ${sha} → store/packages/build-info.json`);

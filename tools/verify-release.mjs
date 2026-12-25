@@ -2,7 +2,7 @@
 /* 发版前一键体检：版本真相、发布包完整性、哈希、源码包裁剪、正式包 stub。
  *
  *   node tools/verify-release.mjs                    # 完整体检（需要本地已打包）
- *   node tools/verify-release.mjs --version 1.4.13   # 覆盖期望版本号
+ *   node tools/verify-release.mjs --version 1.4.14   # 覆盖期望版本号
  *   node tools/verify-release.mjs --skip-packages   # CI：只做版本一致性 + 清单 schema，不碰 zip
  *   node tools/verify-release.mjs --root <dir>      # 指定仓库根（供 test/verify-release-test.mjs 造场景）
  *
@@ -233,6 +233,24 @@ if (!skipPackages) {
     check(`${t}: SHA-256 前 8 位见于 store/README.md`, () => {
       const prefix = (actual ? actual.sha256 : wantSha).slice(0, 8);
       return { ok: !!prefix && readme.includes(prefix), detail: `前缀 ${prefix}` };
+    });
+  }
+
+  if (info.serviceExe) {
+    const p = info.serviceExe;
+    const exe = join(ROOT, 'store', 'packages', p.file);
+    check('serviceExe: 预编译 exe 存在且 bytes / sha256 与 build-info.json 一致', () => {
+      if (!existsSync(exe)) return { ok: false, detail: '缺少 ' + rel(exe) };
+      const buf = readFileSync(exe);
+      const s = sha256(buf);
+      return {
+        ok: buf.length === p.bytes && s === p.sha256,
+        detail: `实际 ${buf.length} B / ${s.slice(0, 8)}… · 记录 ${p.bytes} B / ${String(p.sha256 || '').slice(0, 8)}…`,
+      };
+    });
+    check('serviceExe: SHA-256 前 8 位见于 store/README.md', () => {
+      const prefix = String(p.sha256 || '').slice(0, 8);
+      return { ok: !!prefix && readme.includes(prefix), detail: prefix };
     });
   }
 

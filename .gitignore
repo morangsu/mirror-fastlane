@@ -1,5 +1,6 @@
 node_modules/
 dist/
+tools/mirror-fastlane/target/
 *.log
 .DS_Store
 

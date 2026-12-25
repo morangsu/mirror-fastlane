@@ -51,5 +51,23 @@ for (const p of info.packages) {
   }
 }
 
+if (info.serviceExe) {
+  const p = info.serviceExe;
+  const bytes = Number(p.bytes).toLocaleString('en-US');
+  const sha8 = String(p.sha256).slice(0, 8);
+  const idx = lines.findIndex(l => l.includes(p.file) && l.includes('SHA-256'));
+  if (idx >= 0) {
+    const RE = /[\d,]+ B，SHA-256 `[0-9a-f]{8}…`/;
+    if (RE.test(lines[idx])) {
+      const after = lines[idx].replace(RE, bytes + ' B，SHA-256 `' + sha8 + '…`');
+      if (after !== lines[idx]) {
+        lines[idx] = after;
+        changed++;
+        console.log('  ' + p.file + ' → ' + bytes + ' B  ' + sha8 + '…');
+      }
+    }
+  }
+}
+
 writeFileSync(readmePath, lines.join(eol), 'utf8');
 console.log('[sync] 已更新 ' + changed + ' 行；换行保持 ' + (eol === '\r\n' ? 'CRLF' : 'LF'));

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "default_locale": "en",
   "name": "__MSG_extName__",
-  "version": "1.4.13",
+  "version": "1.4.14",
   "description": "__MSG_extDescription__",
   "minimum_chrome_version": "121",
   "browser_specific_settings": {
@@ -27,7 +27,8 @@
   ],
   "host_permissions": [
     "https://github.com/*",
-    "https://codeload.github.com/*"
+    "https://codeload.github.com/*",
+    "http://127.0.0.1:19317/*"
   ],
   "optional_host_permissions": [
     "https://*/*"
@@ -36,7 +37,6 @@
     "service_worker": "background.js",
     "scripts": [
       "lib/core.js",
-      "lib/idb.js",
       "lib/gh-hash.js",
       "lib/auto-hash.js",
       "lib/debug-log.js",

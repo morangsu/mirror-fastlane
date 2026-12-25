@@ -2,8 +2,9 @@ name: test
 
 # 纯 Node 检查 + 一次真浏览器冒烟（headless Chrome）。
 # 下面这些故意不纳入，否则 CI 会长期红叉：
-#   test/redirect-check.mjs / test/taskfile-e2e.mjs  → 依赖真实网络（GitHub/镜像）
+#   test/redirect-check.mjs / test/dispatch-e2e.mjs  → 依赖真实网络或本机 Windows 浏览器/服务
 #   test/run-ps-tests.mjs                            → 需要 Windows PowerShell
+#   tools/mirror-fastlane (cargo test)               → 依赖 Windows WinHTTP / DPAPI / WinRT
 "on":
   push:
     branches: [main]

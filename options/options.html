@@ -266,7 +266,7 @@
       <input type="checkbox" id="hashEnabled">
     </div>
     <div class="row">
-      <div class="k"><b>下载时写校验任务</b><small>点击 GitHub 下载时，把文件名、期望哈希，以及可独立复核的来源锚点（仓库 / tag / 资产 id / 字节数）写成 <code>_mfl-tasks/&lt;文件名&gt;.task.json</code>，由本机脚本读取后比对并弹系统通知。需同时启用上面的「哈希校验」</small></div>
+      <div class="k"><b>下载时直连本机服务</b><small>点击 GitHub 下载时，把文件名、期望哈希与来源锚点直接交给本机 <code>Mirror Fastlane</code> 服务，由它创建 Gopeed 任务并校验 SHA-256，不写 <code>task.json</code></small></div>
       <input type="checkbox" id="hashAuto">
     </div>
     <div class="row">
@@ -274,17 +274,24 @@
       <input type="password" id="token" placeholder="粘贴只读 PAT（可选）" data-i18n-placeholder="phToken" style="max-width:420px">
     </div>
     <div class="row">
-      <div class="k"><small id="hashAutoHint">任务文件落在浏览器自己的下载目录，脚本会自动找到它</small></div>
+      <div class="k"><b>本机服务密钥</b><small>从安装脚本输出或 <code>config.json</code> 的 <code>client_secret</code> 复制，用于鉴权扩展 ↔ 本机服务；只存在浏览器本机，不上传</small></div>
+      <span>
+        <input type="password" id="clientSecret" placeholder="粘贴本机服务密钥" style="max-width:320px">
+        <button id="saveClientSecret">保存并测试</button>
+      </span>
+    </div>
+    <div class="row">
+      <div class="k"><small id="hashAutoHint">本机服务不可用时，自动恢复浏览器原生下载</small></div>
       <button id="openVerify" data-i18n="btnOpenVerify">打开校验页</button>
     </div>
   </div>
   <div class="warnbox" style="margin-top:10px">
-    哈希校验的「自动回报」依赖一个独立脚本，<b>不随扩展打包</b>。Gopeed 2.0 推荐在仓库根目录运行
-    <code>powershell -File tools\check-gopeed.ps1 -Install</code>，部署到
-    <code>%LOCALAPPDATA%\MirrorFastlane</code> 后，在 Gopeed「脚本执行」里挂载 <code>gopeed-hook.ps1</code>；
-    也可从仓库 <code>hooks/</code> 目录自行取用并阅读源码。
-    脚本会把任务文件里的哈希回源 <code>api.github.com</code> 复核一次（只读 GET，可用 <code>-NoNet</code> 关闭），
-    不让磁盘上可被改写的任务文件成为唯一依据。<b>请自行审查其安全性与可靠性</b>。
+    自动校验依赖与扩展同名的本机程序 <code>Mirror Fastlane</code>，<b>不随扩展打包</b>。在仓库根目录运行
+    <code>powershell -File tools\install-mirror-fastlane.ps1</code> 部署到
+    <code>%LOCALAPPDATA%\MirrorFastlane</code>，脚本会生成随机密钥与 DPAPI 加密的 Gopeed 令牌；
+    开启 Gopeed 的 TCP 协议与 Webhook（<code>http://127.0.0.1:19317</code>），再把脚本输出的密钥填到上方。
+    本机服务会用 <code>task.id</code> 精确关联期望哈希、回源 <code>api.github.com</code> 复核官方 digest，
+    Gopeed API 令牌只留在本机配置文件、不进入浏览器。<b>请自行审查其源码与安全性</b>。
   </div>
 
   <h2 data-i18n="secDiag">诊断</h2>

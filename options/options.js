@@ -467,18 +467,39 @@ async function updateHashStatus() {
   const h = s.hash || {};
   let permitted = false;
   try { permitted = await ext.permissions.contains({ origins: ['https://api.github.com/*'] }); } catch {}
+  let secret = '';
+  let direct = null;
+  try {
+    secret = String((await ext.storage.local.get('clientSecret')).clientSecret || '');
+    direct = await ext.runtime.sendMessage({ type: 'direct-status' });
+  } catch {}
+  const el = $('clientSecret');
+  if (el && document.activeElement !== el && el.value !== secret) el.value = secret;
   const missing = [];
   if (!h.enabled) missing.push('「启用哈希校验」未勾选');
-  if (!h.auto) missing.push('「下载时写校验任务」未勾选');
+  if (!h.auto) missing.push('「下载时直连本机服务」未勾选');
   if (!permitted) missing.push('缺少 api.github.com 授权');
+  if (!secret) missing.push('未填本机服务密钥');
+  else if (direct && direct.authError) missing.push('本机服务密钥不匹配');
+  else if (direct && direct.needsSecret) missing.push('本机服务未配置密钥');
+  else if (direct && direct.ready === false) missing.push('本机服务未就绪');
   const ready = missing.length === 0;
   const hasToken = !!String(s.token || '').trim();
   $('hashStatusTag').textContent = ready ? t('hashReady', '已就绪') : t('hashNotReady', '未就绪');
   $('hashStatusTag').className = 'tag ' + (ready ? 'ok' : 'err');
   $('hashStatusHint').textContent = ready
-    ? '点击 GitHub 下载链接会自动写任务文件；' + (hasToken ? 'Token 已配置' : '未填 Token（匿名 60 次/小时，够测试）')
+    ? '点击 GitHub 下载链接会直连本机服务创建 Gopeed 任务并校验；' + (hasToken ? 'Token 已配置' : '未填 Token（匿名 60 次/小时，够测试）')
     : '还差：' + missing.join('、');
 }
+
+$('saveClientSecret').addEventListener('click', async () => {
+  const secret = $('clientSecret').value.trim();
+  const r = await send('set-client-secret', { secret });
+  if (r && r.ok === false) return toast('密钥长度至少 16 位');
+  await refresh();
+  await updateHashStatus();
+  toast(r && r.ready ? '密钥已保存，本机服务已就绪' : '密钥已保存，但本机服务未就绪（检查安装与 Gopeed 配置）');
+});
 
 $('enableAutoHash').addEventListener('click', async () => {
   dbg('ui', '点击 → 一键开启自动校验');
@@ -880,7 +901,7 @@ async function grantMany(targets, label) {
   } else {
     toast(label + '：已申请 ' + origins.length + ' 个域名，正在测速…');
   }
-  await send('probe-these', { ids: targets.map(m => m.id) });
+  await send('probe-these', { ids: targets.map(m => m.id), bases: targets.map(m => m.base) });
   await refresh();
   return true;
 }

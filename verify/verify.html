@@ -80,24 +80,20 @@
     <div class="verdict" id="verdict"></div>
   </div>
 
-  <h2>3 · 校验历史（可选）</h2>
+  <h2>3 · 校验历史</h2>
   <div class="card">
     <div class="row">
-      <button id="pickFile" class="primary">打开 outbox.txt</button>
-      <button id="pickDir">授权整个文件夹</button>
-      <button id="reloadOutbox">重新读取</button>
-      <button id="forgetDir">忘记授权</button>
+      <button id="reloadOutbox" class="primary">刷新历史</button>
+      <button id="forgetDir">清空历史</button>
     </div>
     <div class="kv" id="autoInfo" style="display:grid">
-      <div>任务文件</div><div id="autoState">—</div>
+      <div>本机调度</div><div id="autoState">—</div>
       <div>下载记录</div><div id="autoScan">—</div>
     </div>
     <div class="hint" id="autoHint">
-      自动校验由本机脚本完成，不依赖这里：扩展在下载时写出
-      <code>_mfl-tasks\&lt;文件名&gt;.task.json</code>，脚本据此比对并弹系统通知。
-      这一块只用来<b>查看脚本写下的历史记录</b>。
-      <br>优先用「打开 outbox.txt」——直接选文件，不会碰浏览器的目录访问限制；
-      若选「授权整个文件夹」时提示<b>「此文件夹包含系统文件」</b>，那是浏览器拦的，改选文件即可。
+      自动校验由本机 <code>Mirror Fastlane</code> 服务完成：点击下载时扩展直接把期望哈希与任务交给本机服务，
+      由它创建 Gopeed 任务、计算 SHA-256 并回源复核，<b>不需要文件/文件夹授权</b>。
+      这里的记录来自本机服务，可与上方手动校验结果对照。
     </div>
     <div id="resultWrap" style="display:none">
       <table>
@@ -106,15 +102,13 @@
       </table>
     </div>
     <div class="hint">
-      脚本不在扩展包内：Gopeed 2.0 可运行 <code>tools\check-gopeed.ps1 -Install</code> 部署，
-      或在仓库 <code>hooks/</code> 目录阅读源码后自行配置。
+      本机服务源码在仓库 <code>tools/mirror-fastlane/</code>，可用 <code>tools\install-mirror-fastlane.ps1</code> 部署。
     </div>
   </div>
 </div>
 <script src="../lib/core.js"></script>
 <script src="../lib/debug-log.js"></script>
 <script src="../lib/sha256.js"></script>
-<script src="../lib/idb.js"></script>
 <script src="../lib/gh-hash.js"></script>
 <script src="../lib/auto-hash.js"></script>
 <script src="verify.js"></script>

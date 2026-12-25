@@ -193,33 +193,35 @@ pwsh -NoProfile -File hooks\check-integrity.ps1 -Update
 
    默认部署到 `%LOCALAPPDATA%\MirrorFastlane\`。仓库移动或重新 clone 都不影响挂载。
 
-2. Gopeed → 设置 → 高级 → 开发者 → 脚本执行 → 开启，添加：
-
+2. 从 Releases 下载预编译的 `mirror-fastlane-service-<版本>.exe`（约 530 KB），与仓库的 `tools\install-mirror-fastlane.ps1` 放在同一目录，然后运行：
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-mirror-fastlane.ps1
    ```
-   %LOCALAPPDATA%\MirrorFastlane\gopeed-hook.ps1
-   ```
+   脚本会部署并注册登录自启，**无需安装 Rust**。它是 Windows GUI 子系统程序：**无控制台、无托盘、无 Node / PowerShell 运行时依赖**；同时生成随机 64 位 `client_secret`、把 Gopeed API 令牌转成 DPAPI 密文写入 `config.json`，并打印密钥。运行日志在部署目录的 `webhook-listener.log`。也可用 `-ExePath` 指定 exe 路径；自行改动源码时在 `tools/mirror-fastlane/` 下 `cargo build --release` 后重跑安装脚本。
+3. 把脚本输出的 `client_secret` 填到扩展设置页「本机服务密钥」并点「保存并测试」。Gopeed → 设置 → 高级 → 通信协议设为 TCP（`127.0.0.1:9999`），接口令牌与本机配置一致，重启生效；想换成随机令牌可运行 `tools\install-mirror-fastlane.ps1 -RotateGopeedToken`（自动轮换 Gopeed 令牌并 DPAPI 加密写入，之后重启 Gopeed）。
+4. Gopeed → 设置 → 高级 → 开发者 → **Webhook**：开启并添加 `http://127.0.0.1:19317`；同时**关闭「脚本执行」**（避免每次下载闪命令框，下载由本机服务直调 Gopeed API 创建）。
+5. 建议关闭 Gopeed 内置的 GitHub 镜像，并卸载 Gopeed 浏览器扩展（接管已由 mirror-fastlane 扩展同步完成，避免抢占下载）。
 
-   **路径首尾不要带双引号**（不要填 `"C:\...\gopeed-hook.ps1"`）。Gopeed 直接把输入框内容当文件路径做 `os.Stat`，带字面引号会报 `script file does not exist`，脚本一次都不会执行。填完用 `npm run check:gopeed` 自检。
+### 直连调度：task.id 精确关联
 
-3. 建议关闭 Gopeed 内置的 GitHub 镜像：浏览器里由 mirror-fastlane 的 DNR 改写，Gopeed 收到的是镜像 URL，两边同时开不会叠加提速，只会让行为难判断。
-4. 从 IDM 迁移时，停用 IDM 浏览器扩展与「病毒检查」钩子：两者都会监听 `onDeterminingFilename` 抢占下载。Gopeed 扩展明确放行 `data:` / `blob:`，所以扩展写 `_mfl-tasks\*.task.json` 不会被它接管。
+扩展在用户点击 GitHub 下载时同步阻止浏览器原生下载，取到官方期望哈希与资产锚点后，通过 `POST http://127.0.0.1:19317/dispatch` 交给本机服务；本机服务代理调用 Gopeed `/api/v1/resolve` 与 `/api/v1/tasks` 创建下载任务，拿到 `task.id` 后连同期望哈希写入意图表。**不再写 `task.json`，也不需要文件/文件夹授权**。
 
-`gopeed-hook.ps1` 把 Gopeed 注入的 `GOPEED_TASK_PATH` 传给 `hash-hook.ps1`，并把 Gopeed 下载根目录和该文件所在目录都纳入扫描。Gopeed 会对**每一次**下载完成都调用它，脚本靠任务文件区分：没有对应任务的（非 GitHub 下载）静默退出，不弹通知、不写记录。
+- **成功（`DOWNLOAD_DONE`）**：Webhook 携带同一个 `task.id` → 精确命中意图 → 用 `sha2` 算 SHA-256、经 WinHTTP 回源 `api.github.com` 复核官方 digest，合成可信度结论写 `outbox.txt` 并发 WinRT Toast 通知，结果进入 `results.json` 供扩展 `GET /result?since=` 拉取；
+- **失败（`DOWNLOAD_ERROR`）**：同一 `task.id` 命中意图 → 写 `<完整路径>||fail|<毫秒时间戳>` 与结果队列，扩展显示「下载失败」并弹通知；
+- 本机服务不可用时，扩展自动恢复浏览器原生下载。
 
-Gopeed 浏览器扩展的 `onDeterminingFilename` 也可能把扩展用 `data:` URL 写的任务文件改名为「下载.json」落在下载根目录，而不是 `_mfl-tasks\<文件名>.task.json`。脚本对下载根目录顶层的 `*.json` 按内容识别（必须同时满足 `v=2` + `name` + GitHub 官方 `url`），校验完自动删除，绝不误删其它普通 JSON；若文件被改名后仍找不到，请用校验页手动校验。
+回源凭据沿用部署目录 `auth.txt`（明文或 `dpapi:` 密文，经 `CryptUnprotectData` 解密）与 `GITHUB_TOKEN` 环境变量；加 `--no-net` 可完全关闭联网。镜像真实失败次数记在 `webhook-state.json`，可用 `npm run check:gopeed` 查看。
 
-Gopeed 启动 `.ps1` 时直接调 `powershell -ExecutionPolicy Bypass -File ...`，没有隐藏窗口参数，所以每次完成会看到命令框闪一下，属正常现象。
+### 三侧通信安全
 
-注意两个边界：
+- **回环隔离**：扩展、本机服务、Gopeed 三者只在 `127.0.0.1` 通信；本机服务硬限制 Gopeed API 目标只能是回环地址，不能被诱导请求远端。
+- **令牌不出本机**：Gopeed API 令牌只存在 `config.json` 且以 `dpapi:<base64>` 加密（绑定当前 Windows 用户），由本机服务代发 `X-Api-Token`；扩展不申请 9999 权限、不接触令牌。
+- **扩展鉴权**：`/status`、`/result`、`/dispatch` 要求 `X-MFL-Client` 与 `client_secret` 精确匹配（常量时间比较）；CORS 只回显 `chrome-extension://` / `moz-extension://` 来源，公网网页一律 403。
+- **目标域白名单**：`/dispatch` 只接受 GitHub 官方域与 `builtin-mirrors.json` 中的镜像域名，拒绝被当作任意 URL 下载代理；`expected` 必须为空或 64 位 hex，`repo` 限定字符白名单。
+- **事件闭环**：Gopeed Webhook 无签名，但只有命中 `task.id` 意图表的事件才会触发校验或写 outbox；意图消费即删、24h 过期、同 ID 去重。
+- **资源上限**：请求头 ≤64 KB、body ≤1 MB、单连接 5 秒超时、最多 64 并发。
 
-- Gopeed 只在下载**成功**时触发脚本，失败不触发；想记录失败得靠 Gopeed 自身日志或 Webhook。若已授权扩展读取 `outbox.txt`，写了任务文件却 15 分钟没收到任何结果，弹窗会提示「未收到结果」并给出手动重跑 `hash-hook.ps1 -ScanRecent` 的方法；
-- Gopeed 的脚本环境变量不含原始 URL 与期望哈希，所以期望值仍由 mirror-fastlane 扩展写 `_mfl-tasks\*.task.json` 提供；直接把 GitHub 链接粘进 Gopeed 不会产生任务文件，请用校验页手动校验。
-
-**aria2 / Motrix 备选**：把 `hash-hook.ps1` 挂到「下载完成」回调（aria2 用 `--on-download-complete`，会把文件路径作为参数传入）；失败回调加 `-Status fail` 可记录下载失败。
-
-脚本读取本地文件、计算 SHA-256、把结果写入 `outbox.txt` 并弹通知；此外**默认向 `api.github.com` 发一次只读 GET 回源复核**（可用 `-NoNet` 完全关闭联网）。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件。
-
-脚本通知按以下顺序降级，任一成功即可：BurntToast 模块 → WinRT Toast（依次尝试 PowerShell 5.1 与 PowerShell 7 的 AUMID）→ 托盘气泡。三者都不可用时写一条日志提示检查 Windows 通知权限，不影响校验与 outbox 记录。Chrome / Edge 上更推荐在校验页授权一次 `outbox.txt`，由扩展自己弹通知，绕开 PowerShell 的通知权限问题。
+**独立脚本回退**：`hooks/hash-hook.ps1`、`hooks/gopeed-hook.ps1` 与 Node 版 `tools/webhook-listener.mjs` 仍保留在仓库，供 aria2/Motrix 等下载器或手动校验使用；Gopeed 主链路已不再依赖它们。
 
 ## 回源凭据（可选，建议配）
 

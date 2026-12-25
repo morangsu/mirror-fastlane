@@ -51,7 +51,7 @@ node build.mjs   # 产出 dist/edge、dist/firefox
 
 1. **装完就能用。** 内置镜像已经配好，不需要授权任何东西，下载就会走镜像。
 2. **想按速度挑镜像，点一次「一键授权内置镜像」。** 授权只影响测速排序，不影响改写本身；不授权也能正常下载，只是没法比较快慢。
-3. **想要哈希校验，再看 [哈希校验说明](docs/hash-verify.md)。** 默认关闭，属于额外增强，配起来比前两步麻烦。
+3. **想要自动哈希校验与下载失败通知，再装同名本机服务**（可选）：从 Releases 下载 `mirror-fastlane-service-<版本>.exe`，与仓库的 `tools\install-mirror-fastlane.ps1` 放在同一目录后运行安装脚本即可，**无需安装 Rust**；把脚本输出的密钥填进扩展设置页。详见 [哈希校验说明](docs/hash-verify.md)。
 
 ## 常见问题
 
@@ -88,11 +88,11 @@ node build.mjs   # 产出 dist/edge、dist/firefox
 | `storage` | 保存镜像列表与设置，只在本机 |
 | `alarms` | 定时测速（仅当你把探测模式改成「定时」） |
 | `declarativeNetRequest` | 改写下载地址 |
-| `downloads` | 写校验任务文件；监听下载中断用于换镜像 |
-| `host_permissions`（github.com / codeload.github.com） | 改写目标与发起方 |
+| `downloads` | 监听下载中断用于换镜像 |
+| `host_permissions`（github.com / codeload.github.com / 127.0.0.1:19317） | 改写目标、发起方与本机 Mirror Fastlane 服务；本机通信需安装脚本生成的随机密钥，不接触 Gopeed 令牌 |
 | 可选的镜像域名授权 | 逐个域名按需申请，安装时不索取 |
 | 可选的 `webRequest` | 默认不申请；开启 raw 加速时在点击当下申请，只看 URL 与状态码 |
-| 可选的 `notifications` | 默认不申请；仅在你授权读取 `outbox.txt` 时一并申请，用于把新的哈希校验结论弹成浏览器通知；拒绝不影响核心功能 |
+| 可选的 `notifications` | 默认不申请；用于把新的哈希校验结论弹成浏览器通知；拒绝不影响核心功能 |
 
 ## 更多
 

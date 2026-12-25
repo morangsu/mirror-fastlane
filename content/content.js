@@ -102,7 +102,9 @@
     box._t = setTimeout(() => { box.style.opacity = '0'; }, 2600);
   }
 
-  document.addEventListener('click', async ev => {
+  document.addEventListener('click', ev => {
+    // 修饰键 / 非左键 / 已被阻止的点击不属于普通下载，不能接管
+    if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target && ev.target.closest ? ev.target.closest('a') : null;
     if (!a || !a.href) return;
     // href 可能被改写成「镜像域名 + 原链」；先还原，后面一律用官方直链
@@ -112,45 +114,45 @@
     const maybeArchive = /^https:\/\/(codeload\.github\.com|github\.com\/[^/]+\/[^/]+\/archive\/)/.test(href);
     if (!isRelease && !maybeArchive) return;
 
-    // 设置可能是在页面打开之后才改的，先对齐最新状态再决定是否登记任务
-    await refreshInfo(1500);
-    if (maybeArchive && !info.codeload) return;
+    // 同步拦截：info.directReady 是页面加载时的快照，可能落后于设置页填密钥或本机服务启动。
+    // 若只按快照决定是否 preventDefault，会出现「浏览器原生下载 + Gopeed 任务」双份下载。
+    // 因此一律先拦下，再按后台真实结果决定成功或恢复原生下载。
+    ev.preventDefault();
+    ev.stopPropagation();
+    const restoreDownload = () => { try { location.href = href; } catch { /* ignore */ } };
 
-    D.log('content', '捕获到下载链接点击', {
-      href, rawHref: restored ? a.href : undefined, restored,
-      name: nameOf(href), hashAuto: info.hashAuto, hash: info.hash,
-      clickToast: info.clickToast, active: info.active,
-    });
+    (async () => {
+      await refreshInfo(1500);
+      if (!info.directReady || (maybeArchive && !info.codeload)) {
+        restoreDownload();
+        return;
+      }
 
-    // 上报意图与「是否弹提示」无关：以前两者绑在一起，用户关掉点击提示后
-    // 任务文件就再也不生成了。这里拆开，hashAuto 开就一定上报。
-    if (info.hashAuto) {
-      try {
-        const p = ext.runtime.sendMessage({ type: 'intent', url: href, name: nameOf(href) });
-        if (p && typeof p.then === 'function') {
-          p.then(r => D.log('content', 'intent 返回', r))
-            .catch(e => D.log('content', 'intent 失败', String(e && e.message ? e.message : e)));
-        } else {
-          D.log('content', 'intent 已发送（非 Promise 接口）');
-        }
-      } catch (e) { D.log('content', 'intent 发不出去', String(e)); }
-    } else {
-      const h = info.hash || {};
-      const miss = [];
-      if (!h.enabled) miss.push('启用哈希校验');
-      if (!h.auto) miss.push('下载时写校验任务');
-      D.log('content', '未上报：自动校验没开', {
-        hashAuto: info.hashAuto, hash: h,
-        need: miss.length ? '去设置页勾「' + miss.join('」「') + '」，或点「一键开启」' : '检查后台状态',
+      D.log('content', '捕获到下载链接点击', {
+        href, rawHref: restored ? a.href : undefined, restored,
+        name: nameOf(href), directReady: info.directReady, clickToast: info.clickToast, active: info.active,
       });
-    }
 
-    if (!info.active || !info.clickToast) return;
-    if (!info.best) {
-      toast('所有镜像不可用，本次走主站', 'warn');
-      return;
-    }
-    toast('已切换到镜像：' + info.best.name, 'ok');
+      let r = null;
+      try {
+        r = await ext.runtime.sendMessage({ type: 'intent', url: href, name: nameOf(href) });
+        D.log('content', 'intent 返回', r);
+      } catch (e) {
+        D.log('content', 'intent 失败', String(e && e.message ? e.message : e));
+      }
+      if (!r || r.ok !== true || r.fallback) {
+        D.log('content', '本机调度失败，恢复浏览器下载', r && r.reason);
+        restoreDownload();
+        return;
+      }
+
+      if (!info.active || !info.clickToast) return;
+      if (!info.best) {
+        toast('所有镜像不可用，本次走主站', 'warn');
+        return;
+      }
+      toast('已切换到镜像：' + info.best.name, 'ok');
+    })();
   }, true);
 
   /* --------------------------------- 启动 -------------------------------- */
@@ -191,7 +193,8 @@
   if (ext.storage && ext.storage.onChanged) {
     try {
       ext.storage.onChanged.addListener((changes, area) => {
-        if (area !== 'local' || !changes || !changes.settings) return;
+        if (area !== 'local' || !changes) return;
+        if (!changes.settings && !changes.clientSecret && !changes.directHost) return;
         D.log('content', '检测到设置变更，重新读取状态');
         refreshInfo(2000).then(() => { if (info.active && info.markLinks) scan(); });
       });

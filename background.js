@@ -2,7 +2,7 @@
 'use strict';
 
 if (typeof importScripts === 'function' && typeof MFL === 'undefined') {
-  importScripts('lib/core.js', 'lib/idb.js', 'lib/gh-hash.js', 'lib/auto-hash.js', 'lib/debug-log.js');
+  importScripts('lib/core.js', 'lib/gh-hash.js', 'lib/auto-hash.js', 'lib/debug-log.js');
 }
 
 const ext = (typeof browser !== 'undefined' && browser.runtime) ? browser : chrome;
@@ -21,9 +21,9 @@ const K = {
   hashSeen: 'hashSeen',
   hashResults: 'hashResults',
   hashStatus: 'hashStatus',
-  outboxSeen: 'outboxSeen',     // 已读过的 outbox 条目键（用于只通知新增行）
-  outboxRows: 'outboxRows',     // 最近 outbox 条目快照（供 popup / 看门狗使用）
-  outboxReady: 'outboxReady',   // 是否已授权并成功读过 outbox
+  outboxRows: 'outboxRows',     // 最近校验结果快照（供 popup 使用）
+  outboxReady: 'outboxReady',   // 是否已与本机调度器接通
+  resultSince: 'resultSince',   // 已消费的本机结果时间戳
   verifyStatus: 'verifyStatus', // 最近一条校验结论
   ruleFingerprint: 'ruleFingerprint',
   rawSample: 'rawSample',       // 最近 N 条「看得到结果」的 raw 请求
@@ -45,7 +45,8 @@ const PROBE_GAP_MS = 30 * 60 * 1000;   // 按需探测的最小间隔
 const ALARM_PROBE = 'mfl-probe';
 const ALARM_TICK = 'mfl-tick';
 const ALARM_LIST = 'mfl-list';
-const ALARM_OUTBOX = 'mfl-outbox';
+const ALARM_RESULT = 'mfl-result';
+const DIRECT_HOST = 'http://127.0.0.1:19317';
 const LIST_REFRESH_MS = 24 * 3600 * 1000;   // 远程清单超过这个时间没取到过就自动拉一次
 const LIST_RETRY_MS = 30 * 60 * 1000;       // 失败后的最小重试间隔：避免每次 SW 唤醒都重打一遍候选源
 const LIST_DELETE_MS = 24 * 3600 * 1000;    // 镜像连续缺失超过这个时间才从列表移除（抗抖动）
@@ -384,12 +385,19 @@ function nextRawStats(prev, raw) {
   return { ttfb: raw.ttfb || 0, failures: 0, lastProbe: Date.now(), lastError: '' };
 }
 
-async function probeAll(reason, onlyIds) {
+async function probeAll(reason, onlyIds, onlyBases) {
   const settings = await getSettings();
   const mirrors = await getMirrors();
-  // onlyIds 给了就只测这些（比如刚授权的一批），避免把整张表重测一遍
-  const want = (onlyIds && onlyIds.length) ? new Set(onlyIds) : null;
-  let targets = mirrors.filter(m => m.enabled && (!want || want.has(m.id)));
+  // 只测刚授权的一批；id 会撞车（a-b.com 与 a.b.com），优先按 base 精确匹配
+  const wantIds = (onlyIds && onlyIds.length) ? new Set(onlyIds) : null;
+  const wantBases = (onlyBases && onlyBases.length)
+    ? new Set(onlyBases.map(b => MFL.normalizeBase(b))) : null;
+  const picked = m => {
+    if (wantBases) return wantBases.has(MFL.normalizeBase(m.base));
+    if (wantIds) return wantIds.has(m.id);
+    return true;
+  };
+  let targets = mirrors.filter(m => m.enabled && picked(m));
 
   if (!want && reason !== 'manual') {
     // probeCacheHours 以前只是个没人读的死设置：按时/按需探测跳过缓存期内已测过且健康的，
@@ -606,7 +614,6 @@ async function refreshPermissions() {
 
 /* ------------------------------ 校验任务文件 ------------------------------ */
 
-const TASK_FOLDER = '_mfl-tasks';
 const TASK_MAX_AGE_MS = 24 * 3600 * 1000;
 
 /** 记录用户点击过的下载地址，供核对与展示 */
@@ -624,99 +631,139 @@ async function recordIntent(url, name) {
   return next;
 }
 
+let directStatusCache = { at: 0, status: null };
+let pollBusy = false;
+
+async function directHost() {
+  const o = await ext.storage.local.get('directHost');
+  return o.directHost || DIRECT_HOST;
+}
+
+async function clientSecret() {
+  const o = await ext.storage.local.get('clientSecret');
+  return String(o.clientSecret || '');
+}
+
+async function directHeaders() {
+  return {
+    'Content-Type': 'application/json',
+    'X-MFL-Client': await clientSecret(),
+  };
+}
+
+async function getDirectStatus(force) {
+  const now = Date.now();
+  if (!force && now - directStatusCache.at < 10000 && directStatusCache.status) return directStatusCache.status;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 2000);
+    const r = await fetch((await directHost()) + '/status', {
+      signal: ctrl.signal, cache: 'no-store', credentials: 'omit', headers: await directHeaders(),
+    });
+    clearTimeout(timer);
+    if (r.status === 401) {
+      const authErr = { ready: false, needsSecret: true, authError: true };
+      directStatusCache = { at: now, status: authErr };
+      return authErr;
+    }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    directStatusCache = { at: now, status: j };
+    return j;
+  } catch (e) {
+    directStatusCache = { at: now, status: null };
+    return null;
+  }
+}
+
 async function getHashStatus() {
   const o = await ext.storage.local.get([
     K.intents, 'lastTask', K.outboxReady, K.outboxRows, K.verifyStatus,
   ]);
   const rows = Array.isArray(o[K.outboxRows]) ? o[K.outboxRows] : [];
-  const lastTask = o.lastTask || null;
-  const outboxReady = !!o[K.outboxReady];
   return {
     intents: (o[K.intents] || []).length,
-    lastTask,
-    outboxReady,
+    lastTask: o.lastTask || null,
+    outboxReady: !!o[K.outboxReady],
     verifyStatus: o[K.verifyStatus] || null,
     recent: rows.slice(0, 5),
-    // 看门狗：只有在「已授权读 outbox」时才判断，避免未授权用户看到误报
-    pending: outboxReady ? AH.pendingTask(lastTask, rows) : null,
+    pending: null,
   };
 }
 
-/* ---------------------- outbox 自动回流（Chromium） ----------------------
- * 浏览器下载的 task.json 由本地 Gopeed 脚本写出结果到 outbox.txt。
- * 校验页授权的 FSA 句柄存在 IDB 里，后台每分钟读一次：
- *   - 结果回填到扩展状态，popup 直接可见；
- *   - 新结果用扩展自身的 notifications 弹窗（可选权限），不再依赖 PowerShell 通知权限。
- * Firefox 没有 File System Access API，自动回流不可用，仍由脚本通知 + 校验页手动查看。
+/* ---------------------- 本机结果回流（HTTP 19317） ----------------------
+ * 扩展与本机 Mirror Fastlane 服务通过 127.0.0.1:19317 直连：
+ *   - 点击下载时 POST /dispatch 创建 Gopeed 任务并传递期望哈希；
+ *   - 后台定时 GET /result?since= 拉取新结论，回填 popup 并弹浏览器通知；
+ *   不再写 task.json、不再需要 File System Access 授权或 outbox 轮询。
  */
-let outboxBusy = false;
-
-async function getOutboxHandle() {
-  try { const f = await IDB.get('outboxFile'); if (f) return { kind: 'file', handle: f }; } catch { }
-  try { const d = await IDB.get(IDB.HANDLE_KEY); if (d) return { kind: 'dir', handle: d }; } catch { }
-  return null;
-}
-
-async function readOutboxText(rec) {
-  const h = rec.handle;
-  if (typeof h.queryPermission === 'function') {
-    const p = await h.queryPermission({ mode: 'read' });
-    if (p !== 'granted') return null;
+function classifyNativeResult(r) {
+  const state = String(r.state || '').toLowerCase();
+  const trust = String(r.trust || '').toLowerCase();
+  const actual = String(r.actual || '');
+  const name = r.name || '';
+  if (state === 'fail' && !actual) {
+    return { label: '下载失败', tone: 'fail', title: '下载失败', body: name + '\n本次下载未完成，未做哈希校验' };
   }
-  if (rec.kind === 'file') return await (await h.getFile()).text();
-  for (const rel of ['_mfl-tasks', '']) {
-    try {
-      const dir = rel ? await h.getDirectoryHandle(rel) : h;
-      const fh = await dir.getFileHandle('outbox.txt');
-      return await (await fh.getFile()).text();
-    } catch { /* 换下一个位置 */ }
+  if (state === 'fail') {
+    return { label: '哈希不符', tone: 'fail', title: '校验失败', body: name + '\n哈希不一致，文件可能损坏或被篡改\n建议重新下载' };
   }
-  return null;
+  if (state === 'conflict') {
+    return { label: '哈希来源冲突', tone: 'fail', title: '哈希来源被改动', body: name + '\n期望哈希与 GitHub API 不一致' };
+  }
+  if (trust === 'pass-unverified') {
+    return { label: '未复核', tone: 'warn', title: '校验通过（未复核）', body: name + '\n仅凭扩展传入的期望哈希通过' };
+  }
+  if (trust === 'none') {
+    return { label: '仅本地值', tone: 'muted', title: '已计算哈希', body: name + '\n未取得官方哈希，仅报告本地值' };
+  }
+  return { label: '校验通过', tone: 'ok', title: '校验通过', body: name + '\nSHA-256 与官方值一致' };
 }
 
-async function syncAlarmOutbox(want) {
-  const cur = await ext.alarms.get(ALARM_OUTBOX);
-  if (!want) { if (cur) await ext.alarms.clear(ALARM_OUTBOX); return; }
-  if (!cur || cur.periodInMinutes !== 1) await ext.alarms.create(ALARM_OUTBOX, { periodInMinutes: 1 });
-}
-
-async function pollOutbox() {
-  if (outboxBusy) return { ok: false, busy: true };
-  outboxBusy = true;
+async function pollResults(force) {
+  if (pollBusy) return { ok: false, busy: true };
+  pollBusy = true;
   try {
-    const rec = await getOutboxHandle();
-    if (!rec) { await syncAlarmOutbox(false); return { ok: false, reason: 'no-handle' }; }
-    const text = await readOutboxText(rec);
-    if (text == null) { await syncAlarmOutbox(false); return { ok: false, reason: 'no-permission' }; }
-    await syncAlarmOutbox(true);
-
-    const entries = MFL.mergeOutbox(text.split(/\r?\n/), 200);
-    const o = await ext.storage.local.get([K.outboxSeen, K.intents, 'lastTask']);
-    const seen = Array.isArray(o[K.outboxSeen]) ? o[K.outboxSeen] : [];
-    const isFirst = seen.length === 0;
-    const fresh = AH.freshEntries(seen, entries);
+    const st = await getDirectStatus(force);
+    if (!st || st.ready !== true) { await syncAlarmResult(false); return { ok: false, reason: 'not-ready' }; }
+    const o = await ext.storage.local.get(K.resultSince);
+    const since = Number(o[K.resultSince]) || 0;
+    const r = await fetch((await directHost()) + '/result?since=' + since, {
+      cache: 'no-store', credentials: 'omit', headers: await directHeaders(),
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const list = await r.json();
+    if (!Array.isArray(list) || !list.length) {
+      if (!o[K.resultSince]) await ext.storage.local.set({ [K.outboxReady]: true, [K.resultSince]: Date.now() });
+      await syncAlarmResult(true);
+      return { ok: true, entries: 0, fresh: 0 };
+    }
+    await syncAlarmResult(true);
+    const fresh = list.filter(x => Number(x.ts) > since);
     const patch = {
-      [K.outboxSeen]: AH.pushSeen(seen, entries),
-      [K.outboxRows]: entries.slice(0, 50),
       [K.outboxReady]: true,
+      [K.resultSince]: Math.max(since, ...list.map(x => Number(x.ts) || 0)),
     };
-    if (entries.length) {
-      const top = entries[0];
-      const c = AH.classifyResult(top);
-      patch[K.verifyStatus] = {
-        name: top.name, path: top.path, hash: top.hash, status: top.status,
-        trust: top.trust, ts: top.ts, label: c.label, tone: c.tone,
-      };
+    const rows = fresh.map(x => ({
+      path: x.name || '', name: x.name || '', hash: x.actual || '',
+      status: x.state === 'ok' ? 'ok' : 'fail', trust: x.trust || '',
+      ts: Number(x.ts) || Date.now(),
+    }));
+    if (rows.length) {
+      const prev = await ext.storage.local.get(K.outboxRows);
+      patch[K.outboxRows] = rows.concat(Array.isArray(prev[K.outboxRows]) ? prev[K.outboxRows] : []).slice(0, 50);
+      const c = classifyNativeResult(fresh[0]);
+      patch[K.verifyStatus] = Object.assign({}, rows[0], { label: c.label, tone: c.tone });
     }
     await ext.storage.local.set(patch);
 
-    // 首次授权只建立基线，不把历史记录一口气弹成通知
-    if (!isFirst && fresh.length) {
+    // 首次连接只建立基线，不把历史结果逐条弹成通知
+    if (since && fresh.length) {
       let canNotify = false;
       try { canNotify = await ext.permissions.contains({ permissions: ['notifications'] }); } catch { }
       if (canNotify && ext.notifications && ext.notifications.create) {
         for (const e of fresh.slice(0, 3)) {
-          const c = AH.classifyResult(e);
+          const c = classifyNativeResult(e);
           if (!c.title) continue;
           const id = 'mfl-verify-' + e.ts + '-' + Math.random().toString(36).slice(2, 8);
           try {
@@ -726,18 +773,24 @@ async function pollOutbox() {
               title: '镜像快车道 · ' + c.title,
               message: c.body,
             });
-          } catch (err) { dbg('outbox', '系统通知失败', String(err && err.message ? err.message : err)); }
+          } catch (err) { dbg('result', '系统通知失败', String(err && err.message ? err.message : err)); }
         }
       }
-      dbg('outbox', '发现新校验结果', { count: fresh.length, latest: entries[0] && entries[0].name });
+      dbg('result', '发现新校验结果', { count: fresh.length, latest: fresh[0] && fresh[0].name });
     }
-    return { ok: true, entries: entries.length, fresh: fresh.length, pending: AH.pendingTask(o.lastTask, entries) };
+    return { ok: true, entries: list.length, fresh: fresh.length };
   } catch (e) {
-    dbg('outbox', '读取 outbox 异常', String(e && e.message ? e.message : e));
+    dbg('result', '拉取结果异常', String(e && e.message ? e.message : e));
     return { ok: false, error: String(e && e.message ? e.message : e) };
   } finally {
-    outboxBusy = false;
+    pollBusy = false;
   }
+}
+
+async function syncAlarmResult(want) {
+  const cur = await ext.alarms.get(ALARM_RESULT);
+  if (!want) { if (cur) await ext.alarms.clear(ALARM_RESULT); return; }
+  if (!cur || cur.periodInMinutes !== 1) await ext.alarms.create(ALARM_RESULT, { periodInMinutes: 1 });
 }
 
 async function hasApiPermission() {
@@ -745,84 +798,18 @@ async function hasApiPermission() {
   catch { return false; }
 }
 
-function base64Of(str) {
-  const bytes = new TextEncoder().encode(str);
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-
-/**
- * Service Worker 里没有 URL.createObjectURL，只能用 data:；
- * Firefox 的 event page 有它，但 downloads API 明确拒绝 data:，所以用 blob:。
- * 这是两个内核之间必须的差异。
- */
-function makeTaskUrl(payload) {
-  const json = JSON.stringify(payload);
-  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-    return { url: URL.createObjectURL(new Blob([json], { type: 'application/json' })), revoke: true };
-  }
-  return { url: 'data:application/json;base64,' + base64Of(json), revoke: false };
-}
-
-function safeFileName(name) {
-  return String(name || '').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 120);
-}
-
-/**
- * 把校验任务写成 JSON 落到浏览器下载目录的 _mfl-tasks/ 下。
- * 下载目录由浏览器决定，扩展无法指定到别处——这是 downloads API 的硬边界。
- */
-async function writeTaskFile(task) {
-  if (!ext.downloads || !ext.downloads.download) {
-    DBG.log('task', '浏览器没有 downloads API');
-    return { ok: false, reason: 'no-downloads-api' };
-  }
-
-  const name = safeFileName(task.name);
-  if (!name) { DBG.log('task', '文件名非法', task.name); return { ok: false, reason: 'bad-name' }; }
-
-  let made;
-  try { made = makeTaskUrl(task); } catch { return { ok: false, reason: 'encode-failed' }; }
-
-  dbg('task', '准备写任务文件', {
-    name, filename: TASK_FOLDER + '/' + name + '.task.json',
-    expected: task.expected || null, source: task.source || '', scheme: made.url.slice(0, 12),
-  });
-
-  try {
-    const id = await ext.downloads.download({
-      url: made.url,
-      filename: TASK_FOLDER + '/' + name + '.task.json',
-      conflictAction: 'overwrite',
-      saveAs: false,
-    });
-    DBG.log('task', '任务文件已写入', {
-      id, path: TASK_FOLDER + '/' + name + '.task.json', scheme: made.url.slice(0, 12),
-    });
-    // 从下载列表移除记录（只清历史，不删文件），避免每次下载都留痕
-    setTimeout(() => { try { ext.downloads.erase({ id }); } catch { } }, 2000);
-    if (made.revoke) setTimeout(() => { try { URL.revokeObjectURL(made.url); } catch { } }, 3000);
-
-    await ext.storage.local.set({ lastTask: { name, at: Date.now(), ok: true } });
-    return { ok: true, id, name };
-  } catch (e) {
-    const why = String(e && e.message ? e.message : e);
-    DBG.log('task', '任务文件写入失败', why);
-    return { ok: false, reason: why };
-  }
-}
-
-/** 点击下载时调用：记意图 → 尽力取期望哈希 → 写任务文件交给脚本校验 */
+/** 点击下载时调用：取期望哈希 → POST /dispatch 由本机服务在 Gopeed 创建任务 */
 async function createVerifyTask(rawUrl, name) {
   // 下载器/镜像页传来的可能是 https://<mirror>/https://github.com/... ，
   // 先还原成官方直链，否则取期望哈希和回源锚点都会失败。
   const url = MFL.normalizeGitHubUrl(String(rawUrl || ''));
   const settings = await getSettings();
   DBG.log('intent', '创建任务', { url, restored: url !== rawUrl, name, hash: settings.hash });
-  if (!settings.hash || !settings.hash.enabled || !settings.hash.auto) {
-    DBG.log('intent', '跳过：哈希校验未开启', settings.hash);
-    return { ok: false, skipped: 'disabled' };
+
+  const st = await getDirectStatus();
+  if (!st || st.ready !== true) {
+    DBG.log('intent', '本机服务未就绪', st);
+    return { ok: false, fallback: true, reason: 'local-service-not-ready' };
   }
 
   const finalName = name || AH.nameFromUrl(url);
@@ -861,9 +848,37 @@ async function createVerifyTask(rawUrl, name) {
     DBG.log('intent', '没有 api.github.com 权限，任务里不会有期望值');
   }
 
-  return writeTaskFile(Object.assign({
-    v: 2, name: finalName, url, expected, source, ts: Date.now(),
-  }, meta));
+  // 用与 DNR 规则相同的首选镜像构造 Gopeed 下载 URL
+  const mirrors = await getMirrors();
+  const picked = MFL.chooseMirrors(mirrors, settings);
+  const base = picked && picked.primary && MFL.normalizeBase(picked.primary.base);
+  const finalUrl = base ? base + '/' + url : url;
+  const payload = {
+    finalUrl, name: finalName, expected: expected || '', source,
+    repo: meta.repo, tag: meta.tag, assetId: meta.assetId, size: meta.size, ts: Date.now(),
+  };
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const r = await fetch((await directHost()) + '/dispatch', {
+      method: 'POST',
+      headers: await directHeaders(),
+      body: JSON.stringify(payload),
+      signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
+    });
+    clearTimeout(timer);
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.taskId) throw new Error(j.error || ('HTTP ' + r.status));
+    await ext.storage.local.set({ lastTask: { name: finalName, at: Date.now(), ok: true, taskId: j.taskId } });
+    await syncAlarmResult(true);
+    DBG.log('intent', 'dispatch 成功', { taskId: j.taskId, name: finalName, finalUrl });
+    return { ok: true, dispatched: true, taskId: j.taskId, name: finalName };
+  } catch (e) {
+    clearTimeout(timer);
+    const why = String(e && e.message ? e.message : e);
+    DBG.log('intent', 'dispatch 失败', why);
+    return { ok: false, fallback: true, reason: why };
+  }
 }
 
 /* --------------------------------- 定时器 -------------------------------- */
@@ -902,9 +917,9 @@ async function syncAlarms() {
     await ext.alarms.create(ALARM_LIST, { periodInMinutes: 720 });
   }
 
-  // outbox 轮询只在用户授权过文件/目录时才排期，默认不空转唤醒 SW
-  const handle = await getOutboxHandle().catch(() => null);
-  await syncAlarmOutbox(!!handle);
+  // 本机结果轮询只在接通过本机服务时排期，默认不空转唤醒 SW
+  const st = await getDirectStatus().catch(() => null);
+  await syncAlarmResult(!!(st && st.ready));
 }
 
 ext.alarms.onAlarm.addListener(async alarm => {
@@ -917,8 +932,8 @@ ext.alarms.onAlarm.addListener(async alarm => {
     await applyRules();
   } else if (alarm.name === ALARM_LIST) {
     maybeRefreshList(false).catch(() => {});
-  } else if (alarm.name === ALARM_OUTBOX) {
-    await pollOutbox();
+  } else if (alarm.name === ALARM_RESULT) {
+    await pollResults();
   }
 });
 
@@ -1060,7 +1075,7 @@ const handlers = {
   // 'update-mirror' 已删除：1.4.7 之后没有调用方，而它正是「把 permitted 写死成 true」那条 bug 的入口。
 
   'probe-all': async () => probeAll('manual'),
-  'probe-these': async msg => probeAll('manual', msg.ids || []),
+  'probe-these': async msg => probeAll('manual', msg.ids || [], msg.bases || []),
   'probe-one': async msg => {
     const list = await getMirrors();
     // 同上：按 base 精确定位，避免撞 id 时测错行
@@ -1130,12 +1145,13 @@ const handlers = {
         hasToken: !!String(settings.token || '').trim(),
       },
       best: best ? { name: best.name, host: MFL.hostOf(best.base) } : null,
+      directReady: !!(await getDirectStatus() || {}).ready,
     };
   },
 
-  /* --------------------------- 校验任务文件 --------------------------- */
+  /* --------------------------- 直连调度与校验 --------------------------- */
 
-  // 页面点击下载时由内容脚本上报：记下意图并写出校验任务，交给本地脚本比对
+  // 页面点击下载时由内容脚本上报：记下意图并交给本机服务创建 Gopeed 任务与校验
   'intent': async msg => {
     if (!msg || !msg.url) return { ok: false };
     return createVerifyTask(msg.url, msg.name);
@@ -1143,8 +1159,18 @@ const handlers = {
 
   'hash-state': async () => Object.assign({ ok: true }, await getHashStatus()),
 
+  'direct-status': async () => Object.assign({ ok: true }, (await getDirectStatus(true)) || { ready: false }),
+
+  'set-client-secret': async msg => {
+    const s = String((msg && msg.secret) || '').trim();
+    if (s && s.length < 16) return { ok: false, reason: 'too-short' };
+    await ext.storage.local.set({ clientSecret: s });
+    directStatusCache = { at: 0, status: null };
+    return Object.assign({ ok: true }, (await getDirectStatus(true)) || { ready: false });
+  },
+
   'poll-outbox': async () => {
-    const r = await pollOutbox();
+    const r = await pollResults(true);
     await syncAlarms();
     return r;
   },
@@ -1152,21 +1178,9 @@ const handlers = {
   'hash-forget': async () => {
     await ext.storage.local.remove([
       K.intents, 'lastTask', K.hashSeen, K.hashResults, 'hashStatus',
-      K.outboxSeen, K.outboxRows, K.outboxReady, K.verifyStatus,
+      K.outboxRows, K.outboxReady, K.resultSince, K.verifyStatus,
     ]);
     return Object.assign({ ok: true }, await getHashStatus());
-  },
-
-  // 手动补写一个任务文件（调试或补发用）
-  'hash-task': async msg => {
-    if (!msg || !msg.url) return { ok: false };
-    const url = MFL.normalizeGitHubUrl(String(msg.url));
-    return writeTaskFile({
-      v: 2, name: msg.name || AH.nameFromUrl(url), url,
-      expected: msg.expected || null, source: msg.source || '手动', ts: Date.now(),
-      sourceKind: msg.sourceKind || 'manual',
-      repo: msg.repo || '', tag: msg.tag || '', assetId: msg.assetId || 0, size: msg.size || 0,
-    });
   },
 
   'maybe-probe': async () => {
@@ -1183,7 +1197,7 @@ const handlers = {
 };
 
 // 轮询类消息每隔几秒就来一次，记进日志只会淹没真正的操作
-const QUIET_MSG = new Set(['get-state', 'hash-state', 'badge-info', 'maybe-probe', 'sync-alarms', 'poll-outbox']);
+const QUIET_MSG = new Set(['get-state', 'hash-state', 'badge-info', 'maybe-probe', 'sync-alarms', 'poll-outbox', 'direct-status']);
 
 function briefResult(r) {
   if (!r || typeof r !== 'object') return { value: r };
@@ -1475,6 +1489,15 @@ async function buildSelfCheck() {
     push(apiOk ? 'ok' : 'warn', apiOk ? '哈希校验权限正常' : '哈希校验已开启，但缺少 api.github.com 权限，取不到期望哈希');
   }
 
+  if (s.hash && s.hash.enabled && s.hash.auto) {
+    const st = await getDirectStatus(true);
+    if (!st) push('fail', '本机 Mirror Fastlane 服务未连接：下载将恢复浏览器原生方式');
+    else if (st.authError) push('fail', '本机服务密钥不匹配：请在设置页重新填入 client_secret');
+    else if (st.needsSecret) push('fail', '本机服务尚未配置 client_secret');
+    else if (!st.ready) push('warn', '本机服务未就绪（检查 Gopeed API 令牌与 Webhook）');
+    else push('ok', '本机 Mirror Fastlane 服务已就绪（直连调度可用）');
+  }
+
   const bytes = await ext.storage.local.getBytesInUse(null).catch(() => 0);
   push(bytes > 1024 * 1024 ? 'warn' : 'ok', 'storage 占用 ' + Math.round(bytes / 1024) + ' KB');
   push(st.mirrors.length > 60 ? 'warn' : 'ok', '镜像条数 ' + st.mirrors.length + '（上限 60）');
@@ -1503,8 +1526,8 @@ async function buildSelfCheck() {
 }
 
 /* ---------------------------- 下载事件（诊断） ----------------------------
- * 关键：任务文件到底落在哪个目录，扩展自己说了不算，浏览器给的真实路径才算。
- * 如果这里出现的是浏览器默认下载目录、而不是脚本实际扫描的目录，任务就会匹配不上。
+ * 直连模式下 GitHub 下载由本机服务创建 Gopeed 任务，浏览器不会生成对应下载项；
+ * 这里的事件主要用于诊断恢复原生下载后的路径与中断原因。
  */
 const DEBUG_ON = (typeof DBG !== 'undefined' && DBG.enabled);
 if (DEBUG_ON && ext.downloads && ext.downloads.onCreated) {

@@ -16,13 +16,8 @@ function dotClass(s) {
 function renderVerify(h) {
   const el = $('verify');
   if (!h || !h.outboxReady) {
-    el.textContent = '未授权读取';
+    el.textContent = '本机服务未连接';
     el.className = 'val muted';
-    return;
-  }
-  if (h.pending) {
-    el.textContent = '未收到结果';
-    el.className = 'val fail';
     return;
   }
   const st = h.verifyStatus;
@@ -59,8 +54,7 @@ function render(s, h) {
   if (noPerm) hints.push(noPerm + ' 个镜像尚未授权访问，去设置页授权');
   if (!s.mirrors.some(m => m.enabled && m.healthy)) hints.push('没有可用镜像，下载将走主站');
   if (s.settings.probeMode === 'ondemand') hints.push('探测模式：仅按需（打开 GitHub 页面时）');
-  if (h && h.pending) hints.push('上次下载 15 分钟未收到校验结果，可手动重跑 hash-hook.ps1 -ScanRecent');
-  else if (h && !h.outboxReady) hints.push('在校验页授权 outbox.txt 可自动显示校验结果并弹通知');
+  if (h && !h.outboxReady) hints.push('本机 Mirror Fastlane 服务未就绪，下载将走浏览器原生方式');
   else if (h && h.verifyStatus && (h.verifyStatus.trust === 'fail' || h.verifyStatus.trust === 'conflict')
     && (!h.lastTask || !h.lastTask.at || h.verifyStatus.ts >= h.lastTask.at - 60000)) {
     hints.push('校验未通过，建议点「换镜像」后重新下载');
