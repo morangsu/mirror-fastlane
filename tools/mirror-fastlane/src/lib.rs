@@ -1,14 +1,24 @@
+pub mod bolt;
+pub mod browser_ext;
 pub mod config;
+pub mod config_gui;
+pub mod gopeed;
+pub mod gopeed_setup;
 pub mod intents;
+pub mod setup;
 pub mod task;
+pub mod toast;
+pub mod update;
 pub mod verify;
 pub mod webhook;
 pub mod platform;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const KEEP_DAYS: i64 = 7;
@@ -16,6 +26,12 @@ pub const MAX_OUTBOX_LINES: usize = 200;
 pub const MAX_RECENT: usize = 50;
 pub const MAX_IDS: usize = 200;
 pub const TASK_FOLDER: &str = "_mfl-tasks";
+/// 服务日志单文件上限（超过就循环轮转）；配合 LOG_BACKUPS 份备份，总占用有上限
+pub const LOG_MAX_BYTES: u64 = 512 * 1024;
+pub const LOG_BACKUPS: usize = 2;
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+static OUTBOX_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -33,13 +49,50 @@ pub fn file_mtime_ms(p: &Path) -> i64 {
         .unwrap_or(0)
 }
 
-pub fn log(file: &Path, msg: &str) {
-    let line = format!("[{}] {}\n", now_ms(), msg);
+fn log_backup_path(file: &Path, idx: usize) -> PathBuf {
+    let mut name: OsString = file.as_os_str().to_os_string();
+    name.push(format!(".{}", idx));
+    PathBuf::from(name)
+}
+
+/// 超过上限就丢弃最旧备份、依次后移，把当前日志改名为 .1；写入量始终有界
+fn rotate_log(file: &Path, backups: usize) {
+    if backups == 0 {
+        let _ = fs::write(file, b"");
+        return;
+    }
+    for i in (2..=backups).rev() {
+        let from = log_backup_path(file, i - 1);
+        let to = log_backup_path(file, i);
+        if from.is_file() {
+            let _ = fs::remove_file(&to);
+            let _ = fs::rename(&from, &to);
+        }
+    }
+    let first = log_backup_path(file, 1);
+    let _ = fs::remove_file(&first);
+    let _ = fs::rename(file, &first);
+}
+
+fn append_log_with_limits(file: &Path, line: &str, max_bytes: u64, backups: usize) {
+    if max_bytes > 0 {
+        if let Ok(meta) = fs::metadata(file) {
+            if meta.len() >= max_bytes {
+                rotate_log(file, backups);
+            }
+        }
+    }
     let _ = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(file)
         .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
+pub fn log(file: &Path, msg: &str) {
+    let line = format!("[{}] {}\n", now_ms(), msg);
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_log_with_limits(file, &line, LOG_MAX_BYTES, LOG_BACKUPS);
     eprintln!("{}", line);
 }
 
@@ -65,11 +118,13 @@ pub fn write_outbox_line(outbox: &Path, file_path: &str, hash: &str, state: &str
     if let Some(dir) = outbox.parent() {
         let _ = fs::create_dir_all(dir);
     }
+    // 并发校验各自算完哈希后会同时写 outbox；追加与裁剪必须串行，否则会互相覆盖丢记录
+    let _guard = OUTBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for _ in 0..6 {
         use std::io::Write;
         if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(outbox) {
             if writeln!(f, "{}", line).is_ok() {
-                trim_outbox(outbox);
+                trim_outbox_unlocked(outbox);
                 return true;
             }
         }
@@ -78,7 +133,7 @@ pub fn write_outbox_line(outbox: &Path, file_path: &str, hash: &str, state: &str
     false
 }
 
-pub fn trim_outbox(outbox: &Path) {
+fn trim_outbox_unlocked(outbox: &Path) {
     let Ok(text) = fs::read_to_string(outbox) else { return };
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let cut = now_ms() - KEEP_DAYS * 86_400_000;
@@ -96,6 +151,11 @@ pub fn trim_outbox(outbox: &Path) {
     if kept.len() != lines.len() {
         let _ = fs::write(outbox, format!("{}\n", kept.join("\n")));
     }
+}
+
+pub fn trim_outbox(outbox: &Path) {
+    let _guard = OUTBOX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    trim_outbox_unlocked(outbox);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -133,6 +193,11 @@ pub struct State {
     pub error_ids: Vec<String>,
     #[serde(default)]
     pub done_ids: Vec<String>,
+    /// 由本服务拉起、受管自动退出的 Gopeed 进程 PID（0 表示未托管）
+    #[serde(default)]
+    pub managed_pid: u32,
+    #[serde(default)]
+    pub managed_since: i64,
 }
 
 impl Default for State {
@@ -143,6 +208,8 @@ impl Default for State {
             recent: Vec::new(),
             error_ids: Vec::new(),
             done_ids: Vec::new(),
+            managed_pid: 0,
+            managed_since: 0,
         }
     }
 }
@@ -180,10 +247,18 @@ impl State {
     }
 }
 
-pub fn load_mirror_hosts(path: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(path) else { return Vec::new() };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
-    v.get("mirrors")
+/// 编译进 exe 的镜像清单兜底：只放了 exe + 安装脚本、没带 builtin-mirrors.json 时仍能校验白名单
+const EMBEDDED_MIRRORS: &str = include_str!("../../../data/builtin-mirrors.json");
+
+/// 编译进 exe 的内置镜像清单原文，首次自举时写到部署目录。
+pub fn embedded_mirrors() -> &'static str {
+    EMBEDDED_MIRRORS
+}
+
+fn parse_mirror_hosts(text: &str) -> Option<Vec<String>> {
+    let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let hosts: Vec<String> = v
+        .get("mirrors")
         .and_then(|m| m.as_array())
         .map(|arr| {
             arr.iter()
@@ -192,6 +267,15 @@ pub fn load_mirror_hosts(path: &Path) -> Vec<String> {
                 .filter(|h| !h.is_empty())
                 .collect()
         })
+        .unwrap_or_default();
+    if hosts.is_empty() { None } else { Some(hosts) }
+}
+
+pub fn load_mirror_hosts(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| parse_mirror_hosts(&t))
+        .or_else(|| parse_mirror_hosts(EMBEDDED_MIRRORS))
         .unwrap_or_default()
 }
 
@@ -330,5 +414,32 @@ mod tests {
         assert_eq!(lines[0].split('|').count(), 4);
         assert!(!text.contains("forged||fail"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn log_rotation_caps_size_and_keeps_recent_lines() {
+        let dir = std::env::temp_dir().join(format!("mfl_log_rot_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("service.log");
+        // 每行 20 字节，上限 100 字节、保留 2 份备份 → 最多 3 个文件滚存
+        for i in 0..40 {
+            append_log_with_limits(&f, &format!("line-{:04}----------\n", i), 100, 2);
+        }
+        let cur = fs::read_to_string(&f).unwrap();
+        assert!(fs::metadata(&f).unwrap().len() <= 120, "当前日志未被轮转截断");
+        assert!(cur.contains("line-0039"), "最新日志应保留");
+        assert!(!cur.contains("line-0000"), "最旧日志应被循环覆盖");
+        assert!(log_backup_path(&f, 1).is_file());
+        assert!(log_backup_path(&f, 2).is_file());
+        assert!(!log_backup_path(&f, 3).exists(), "备份份数超出上限");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_hosts_fall_back_to_embedded_when_file_missing() {
+        let hosts = load_mirror_hosts(Path::new(r"Z:\definitely-missing\builtin-mirrors.json"));
+        assert!(hosts.iter().any(|h| h == "ghfast.top"), "{:?}", hosts);
+        assert!(hosts.len() >= 5);
     }
 }

@@ -1,16 +1,18 @@
-﻿# 检查 Gopeed 2.0 的完成脚本配置是否仍然有效
+﻿# 检查 Gopeed 2.0 与 Mirror Fastlane 本机服务配置是否有效
 #
 # 检查项：
-#   1) 已部署目录（默认 %LOCALAPPDATA%\MirrorFastlane）里的 gopeed-hook.ps1 / hash-hook.ps1
-#      与仓库版本一致，且 hash-hook.ps1 与基线一致；
-#   2) 若找到 Gopeed 配置文件，核对脚本执行开关与 gopeed-hook.ps1 路径；
+#   1) Gopeed 配置：Webhook 指向 127.0.0.1:19317、脚本执行关闭（推荐）、内置镜像关闭；
+#   2) 原生服务部署（默认 %LOCALAPPDATA%\MirrorFastlane）：mirror-fastlane.exe、config.json、
+#      扩展通信密钥、DPAPI 加密的 Gopeed API 令牌（并只读验证与运行中的 Gopeed 匹配）、/status 鉴权与就绪状态；
 #   3) 回源凭据状态（auth.txt / GITHUB_TOKEN）；
-#   4) 链路闭环：outbox.txt 最近记录时间、滞留任务文件。
+#   4) 链路闭环：outbox.txt 最近记录、镜像失败统计。
+#   -Install 仅用于旧版脚本回退：把 hooks\gopeed-hook.ps1 等复制到部署目录；
+#   推荐双击 mirror-fastlane.exe 自动部署原生服务（或运行 tools\install-mirror-fastlane.ps1 静默部署）。
 #
 # 用法：
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1 -Install
-#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1 -Config "<gopeed.json 路径>"
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1 -Config "<gopeed.json 或 gopeed.db 路径>"
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\check-gopeed.ps1 -Install   # 旧版脚本回退
 # 退出码：0 正常 / 1 有问题 / 2 未部署
 
 [CmdletBinding()]
@@ -21,6 +23,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -AssemblyName System.Security
 
 function Say  { param([string]$m) Write-Host $m }
 function Ok   { param([string]$m) Write-Host "[OK] $m"   -ForegroundColor Green }
@@ -129,8 +133,8 @@ if ($Install) {
         }
     }
     Say ''
-    Say '下一步：Gopeed → 设置 → 高级 → 开发者 → 脚本执行 → 开启并添加'
-    Say "  $(Join-Path $DeployDir 'gopeed-hook.ps1')"
+    Say '[旧版回退] 上述 hook 文件仅用于未安装原生服务时的脚本回退。'
+    Say '推荐双击 mirror-fastlane.exe 自动部署原生服务（或在管理员 PowerShell 运行 tools\install-mirror-fastlane.ps1）。'
     exit 0
 }
 
@@ -138,15 +142,24 @@ Say ''
 Say "部署目录   $DeployDir"
 $fail = 0
 
+$hasNative = Test-Path -LiteralPath (Join-Path $DeployDir 'mirror-fastlane.exe') -PathType Leaf
 foreach ($f in $files) {
     $dst = Join-Path $DeployDir $f
     $src = Join-Path $srcDir $f
     if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
-        Bad "未部署 $f（运行本脚本 -Install 部署）"
-        $fail++
+        if ($hasNative) {
+            Warn "旧版回退文件未部署 $f（原生服务不依赖，可忽略）"
+        } else {
+            Bad "未部署 $f（运行本脚本 -Install 部署旧版回退，或安装原生服务）"
+            $fail++
+        }
     } elseif ((Test-Path -LiteralPath $src -PathType Leaf) -and ((Get-Sha256 $src) -ne (Get-Sha256 $dst))) {
-        Bad "$f 与仓库版本不同，请运行 -Install 更新"
-        $fail++
+        if ($hasNative) {
+            Warn "$f 与仓库版本不同（原生服务不依赖旧版回退文件）"
+        } else {
+            Bad "$f 与仓库版本不同，请运行 -Install 更新"
+            $fail++
+        }
     } else {
         Ok "$f 存在且与仓库一致"
     }
@@ -302,10 +315,57 @@ if (Test-Path -LiteralPath $exe -PathType Leaf) {
             $sec = [string]$mc.client_secret
             $tok = [string]$mc.api_token
             if ($sec.Trim().Length -ge 16) { Ok '扩展通信密钥已配置' }
-            else { Bad 'config.json 缺少 client_secret：运行 tools\install-mirror-fastlane.ps1'; $fail++ }
+            else { Bad 'config.json 缺少 client_secret：双击 mirror-fastlane.exe 重新配置（或运行 tools\install-mirror-fastlane.ps1）'; $fail++ }
             if ($tok.StartsWith('dpapi:')) { Ok 'Gopeed API 令牌已 DPAPI 加密' }
-            elseif ($tok.Length -ge 8) { Warn 'Gopeed API 令牌为明文：运行 tools\install-mirror-fastlane.ps1 转为 DPAPI' }
+            elseif ($tok.Length -ge 8) { Warn 'Gopeed API 令牌为明文：双击 mirror-fastlane.exe（或运行 tools\install-mirror-fastlane.ps1）转为 DPAPI' }
             else { Bad 'config.json 未配置 Gopeed API 令牌'; $fail++ }
+            $autoLaunch = if ($null -eq $mc.gopeed_auto_launch) { $true } else { [bool]$mc.gopeed_auto_launch }
+            $autoExit = if ($null -eq $mc.gopeed_auto_exit) { $true } else { [bool]$mc.gopeed_auto_exit }
+            if ($autoLaunch) {
+                $gp = [string]$mc.gopeed_path
+                if (-not $gp) {
+                    try {
+                        $regCmd = [string](Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\gopeed\shell\open\command' -ErrorAction Stop).'(default)'
+                        if ($regCmd -match '^\s*"([^"]+)"') { $gp = $Matches[1] }
+                    } catch { }
+                }
+                if ($gp -and (Test-Path -LiteralPath $gp -PathType Leaf)) {
+                    Ok "按需拉起已开启（gopeed_path=$gp，空闲自动退出=$autoExit）"
+                } else {
+                    Warn '按需拉起已开启，但未找到 gopeed.exe；请双击 mirror-fastlane.exe 打开设置窗口填写「Gopeed 程序路径」（或扩展设置页「本机服务配置」/ 手改 config.json 的 gopeed_path）'
+                }
+            } else {
+                Warn '按需拉起已关闭：Gopeed 需自行保持运行'
+            }
+            # 只读调用 Gopeed /api/v1/config 验证令牌与当前运行进程一致（不触发下载）
+            $plainTok = ''
+            if ($tok.StartsWith('dpapi:')) {
+                try {
+                    $rawTok = [Convert]::FromBase64String($tok.Substring(6).Trim())
+                    $plainTok = [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect(
+                        $rawTok, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser))
+                } catch { $plainTok = '' }
+            } elseif ($tok.Length -ge 8) { $plainTok = $tok }
+            if ($plainTok.Length -ge 8) {
+                $apiBase = if ($mc.gopeed_api_url) { ([string]$mc.gopeed_api_url).TrimEnd('/') } else { 'http://127.0.0.1:9999' }
+                try {
+                    $gr = Invoke-RestMethod -Uri ($apiBase + '/api/v1/config') -Headers @{ 'X-Api-Token' = $plainTok } -TimeoutSec 3 -Method Get
+                    if ($gr.code -eq 0) { Ok 'Gopeed API 令牌与当前运行的 Gopeed 匹配' }
+                    else { Bad 'Gopeed API 拒绝当前令牌：重新执行 tools\install-mirror-fastlane.ps1 -RotateGopeedToken 后重启 Gopeed'; $fail++ }
+                } catch {
+                    $code = 0
+                    try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { }
+                    if ($code -eq 401) {
+                        Bad 'Gopeed API 返回 401：config.json 令牌与运行中的 Gopeed 不一致（重启 Gopeed 让轮换后的令牌生效，或重新安装）'
+                        $fail++
+                    } elseif (-not (Get-Process -Name 'gopeed' -ErrorAction SilentlyContinue)) {
+                        if ($autoLaunch) { Ok 'Gopeed 当前未运行（按需拉起模式：首次点击下载时会自动以隐藏窗口拉起）' }
+                        else { Warn 'Gopeed 当前未运行且按需拉起已关闭；请手动启动或开启 gopeed_auto_launch' }
+                    } else {
+                        Warn ('Gopeed 正在运行但 API 不可达：' + $_.Exception.Message)
+                    }
+                }
+            }
             if ($sec.Trim().Length -ge 16) {
                 try {
                     $r = Invoke-RestMethod -Uri 'http://127.0.0.1:19317/status' -Headers @{ 'X-MFL-Client' = $sec } -TimeoutSec 2
@@ -315,7 +375,7 @@ if (Test-Path -LiteralPath $exe -PathType Leaf) {
             }
         } catch { Warn 'config.json 解析失败' }
     } else {
-        Warn '未找到 config.json：运行 tools\install-mirror-fastlane.ps1'
+        Warn '未找到 config.json：双击 mirror-fastlane.exe 自动配置（或运行 tools\install-mirror-fastlane.ps1）'
     }
     $stateFile = Join-Path $DeployDir 'webhook-state.json'
     if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
@@ -331,9 +391,9 @@ if (Test-Path -LiteralPath $exe -PathType Leaf) {
         } catch { }
     }
 } elseif (Test-Path -LiteralPath $listener -PathType Leaf) {
-    Warn '仍在使用旧版 Node 监听；运行 tools\install-mirror-fastlane.ps1 切换到原生 exe'
+    Warn '仍在使用旧版 Node 监听；双击 mirror-fastlane.exe（或运行 tools\install-mirror-fastlane.ps1）切换到原生 exe'
 } else {
-    Warn '未部署本地监听（运行 tools\install-mirror-fastlane.ps1）'
+    Warn '未部署本地监听（双击 mirror-fastlane.exe 或运行 tools\install-mirror-fastlane.ps1）'
 }
 $alive = $false
 try {
@@ -343,9 +403,9 @@ try {
     $c.Close()
 } catch { }
 if ($alive) { Ok '本地 Webhook 监听 127.0.0.1:19317 正在运行' }
-else { Warn '本地 Webhook 监听未运行：运行 tools\install-mirror-fastlane.ps1' }
+else { Warn '本地 Webhook 监听未运行：双击 mirror-fastlane.exe 启动（或运行 tools\install-mirror-fastlane.ps1）' }
 
 Say ''
-if ($fail -eq 0) { Say '结论：Gopeed 脚本部署与基线有效。' -ForegroundColor Green; exit 0 }
+if ($fail -eq 0) { Say '结论：Gopeed 配置与 Mirror Fastlane 本机服务有效。' -ForegroundColor Green; exit 0 }
 Say '结论：配置有问题，按上面红字修。' -ForegroundColor Red
 exit 1

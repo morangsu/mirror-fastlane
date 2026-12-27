@@ -123,7 +123,12 @@
 
     (async () => {
       await refreshInfo(1500);
-      if (!info.directReady || (maybeArchive && !info.codeload)) {
+      // 三个开关任一关闭都不接管：总开关/生效时段、自动校验（哈希验证 + 下载时直连）、源码包镜像
+      if (!info.active || !info.hashAuto || !info.directReady || (maybeArchive && !info.codeload)) {
+        D.log('content', '未开启直连接管，恢复浏览器下载', {
+          active: info.active, hashAuto: info.hashAuto, directReady: info.directReady,
+          archive: maybeArchive, codeload: info.codeload,
+        });
         restoreDownload();
         return;
       }

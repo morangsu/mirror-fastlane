@@ -155,15 +155,25 @@ try {
   ok('401 被识别为 authError', JSON.parse(bad).authError === true, bad);
   await evalIn(`(async () => { await handlers['set-client-secret']({ secret: '${SECRET}' }); })()`);
 
-  console.log('\n2. 关闭 hash 开关时仍直连接管');
+  console.log('\n2. 关闭哈希开关时不接管（回退浏览器原生下载）');
   const off = await evalIn(`(async () => {
     const s = await getSettings();
     await setSettings({ hash: Object.assign({}, s.hash, { enabled: false, auto: false }) });
     return await handlers['intent']({ url: '${TEST_URL}', name: '${TEST_NAME}' });
   })()`);
   console.log('  ' + JSON.stringify(off));
-  eq('dispatch 成功', off && off.ok, true);
-  eq('返回 taskId', off && off.taskId, 'mock-task-1');
+  eq('关闭自动校验后返回 fallback', off && off.fallback, true);
+  eq('原因是 disabled', off && off.reason, 'disabled');
+  eq('未向本机服务发 dispatch', received.length, 0);
+
+  console.log('\n2b. 开启开关后直连接管');
+  const on = await evalIn(`(async () => {
+    const s = await getSettings();
+    await setSettings({ hash: Object.assign({}, s.hash, { enabled: true, auto: true }) });
+    return await handlers['intent']({ url: '${TEST_URL}', name: '${TEST_NAME}' });
+  })()`);
+  eq('dispatch 成功', on && on.ok, true);
+  eq('返回 taskId', on && on.taskId, 'mock-task-1');
 
   console.log('\n3. dispatch 载荷契约');
   const p = received[received.length - 1];
@@ -176,6 +186,29 @@ try {
     typeof p.assetId === 'number' && typeof p.size === 'number',
     JSON.stringify(p && { repo: p.repo, tag: p.tag, assetId: p.assetId, size: p.size }));
   ok('ts 为毫秒级', p && String(p.ts).length === 13, String(p && p.ts));
+
+  console.log('\n3b. 源码包拆分时 archive 链接走 archive 镜像');
+  const arc = await evalIn(`(async () => {
+    const prevMirrors = await getMirrors();
+    const s = await getSettings();
+    await ext.storage.local.set({ mirrors: [
+      { id: 'p', name: 'Primary', base: 'https://primary.example', enabled: true, healthy: true, score: 100, stats: {}, rawStats: {} },
+      { id: 'a', name: 'Archive', base: 'https://archive.example', enabled: true, healthy: true, score: 50, stats: {}, rawStats: {} },
+    ] });
+    await setSettings({
+      split: Object.assign({}, s.split, { enabled: true }),
+      codeload: Object.assign({}, s.codeload, { enabled: true }),
+    });
+    const r = await handlers['intent']({ url: 'https://github.com/o/r/archive/refs/tags/v1.zip', name: 'v1.zip' });
+    await ext.storage.local.set({ mirrors: prevMirrors });
+    await setSettings({ split: s.split, codeload: s.codeload });
+    return r;
+  })()`);
+  const apr = received[received.length - 1];
+  ok('archive 调度成功', arc && arc.ok === true, JSON.stringify(arc));
+  ok('archive finalUrl 使用 secondary 镜像',
+    !!(apr && apr.finalUrl && apr.finalUrl.startsWith('https://archive.example/https://github.com/o/r/archive/')),
+    apr && apr.finalUrl);
 
   console.log('\n4. 不再写 task.json 降级文件');
   const dl = join(homedir(), 'Downloads', '_mfl-tasks', TEST_NAME + '.task.json');

@@ -274,9 +274,10 @@
       <input type="password" id="token" placeholder="粘贴只读 PAT（可选）" data-i18n-placeholder="phToken" style="max-width:420px">
     </div>
     <div class="row">
-      <div class="k"><b>本机服务密钥</b><small>从安装脚本输出或 <code>config.json</code> 的 <code>client_secret</code> 复制，用于鉴权扩展 ↔ 本机服务；只存在浏览器本机，不上传</small></div>
+      <div class="k"><b>本机服务密钥</b><small>本机服务安装后会自动提供给扩展；若未自动连上，可点「自动获取」，或从 exe 设置窗口复制 <code>client_secret</code> 填入。只存在浏览器本机，不上传</small></div>
       <span>
-        <input type="password" id="clientSecret" placeholder="粘贴本机服务密钥" style="max-width:320px">
+        <input type="password" id="clientSecret" placeholder="点击「自动获取」或粘贴密钥" style="max-width:280px">
+        <button id="autoSecret" title="从本机服务自动领取密钥（仅扩展来源可访问）">自动获取</button>
         <button id="saveClientSecret">保存并测试</button>
       </span>
     </div>
@@ -286,12 +287,83 @@
     </div>
   </div>
   <div class="warnbox" style="margin-top:10px">
-    自动校验依赖与扩展同名的本机程序 <code>Mirror Fastlane</code>，<b>不随扩展打包</b>。在仓库根目录运行
-    <code>powershell -File tools\install-mirror-fastlane.ps1</code> 部署到
-    <code>%LOCALAPPDATA%\MirrorFastlane</code>，脚本会生成随机密钥与 DPAPI 加密的 Gopeed 令牌；
-    开启 Gopeed 的 TCP 协议与 Webhook（<code>http://127.0.0.1:19317</code>），再把脚本输出的密钥填到上方。
+    自动校验依赖与扩展同名的本机程序 <code>Mirror Fastlane</code>，<b>不随扩展打包</b>。
+    从 GitHub Release 下载 <code>mirror-fastlane-service-*.exe</code> 后<b>直接双击</b>即可（放在下载目录、临时目录等任意位置都行）：
+    程序会自举到 <code>%LOCALAPPDATA%\MirrorFastlane</code>，自动配置 Gopeed 的 TCP API / 令牌 / Webhook，
+    并在 Edge / Firefox 中检测扩展版本——未安装或不是最新时自动写入官方商店安装策略（重启浏览器生效），
+    扩展启动后会自动领取本机服务密钥。之后在扩展设置页点一次「一键开启」即可。
     本机服务会用 <code>task.id</code> 精确关联期望哈希、回源 <code>api.github.com</code> 复核官方 digest，
     Gopeed API 令牌只留在本机配置文件、不进入浏览器。<b>请自行审查其源码与安全性</b>。
+  </div>
+
+  <h2>本机服务配置</h2>
+  <div class="card" id="svcCard">
+    <div class="row">
+      <div class="k"><b>本机服务</b><small id="svcStatus">正在读取…</small></div>
+      <button id="svcReload">刷新</button>
+    </div>
+    <div class="row">
+      <div class="k"><b>Gopeed 程序路径</b><small>找不到 Gopeed 时手动填写 <code>gopeed.exe</code> 的完整路径（如 <code>D:\scoop\apps\gopeed\current\gopeed.exe</code>）；留空则按注册表与常见目录自动探测</small></div>
+      <span>
+        <input type="text" id="svcGopeedPath" placeholder="留空 = 自动探测" style="max-width:300px">
+        <button id="svcProbe">自动探测</button>
+      </span>
+    </div>
+    <div class="row">
+      <div class="k"><b>自动拉起 Gopeed</b><small>点击下载时若 Gopeed 未运行，以隐藏窗口启动它</small></div>
+      <input type="checkbox" id="svcAutoLaunch">
+    </div>
+    <div class="row">
+      <div class="k"><b>空闲自动退出</b><small>下载任务全部结束后，结束由本机服务拉起的 Gopeed；用户手动打开的实例不受影响</small></div>
+      <input type="checkbox" id="svcAutoExit">
+    </div>
+    <div class="row">
+      <div class="k"><b>启动提示（toast）</b><small>双击 exe 时在屏幕右上角提示「已启动 / 已在运行」；取消勾选即关闭</small></div>
+      <input type="checkbox" id="svcStartupToast">
+    </div>
+    <div class="row">
+      <div class="k"><b>下载目录</b><small>哈希校验时在此目录查找完成文件；留空使用系统默认下载目录</small></div>
+      <input type="text" id="svcDownloadDir" placeholder="留空 = 默认下载目录" style="max-width:420px">
+    </div>
+    <div class="row">
+      <div class="k"><b>Gopeed API 地址</b><small>默认 <code>http://127.0.0.1:9999</code>；安装时已自动写入 Gopeed，无需手动开启 TCP API</small></div>
+      <input type="text" id="svcGopeedApiUrl" placeholder="http://127.0.0.1:9999" style="max-width:260px">
+    </div>
+    <div class="row">
+      <div class="k"><b>Gopeed API 令牌</b><small id="svcTokenHint">已自动配置（只写不读；留空表示不修改）</small></div>
+      <input type="password" id="svcApiToken" placeholder="留空 = 不修改已有令牌" style="max-width:320px">
+    </div>
+    <div class="row">
+      <div class="k"><small>与 exe 配置窗口（双击 exe）共用同一份 <code>%LOCALAPPDATA%\MirrorFastlane\config.json</code>；保存后立即生效，无需重启服务。</small></div>
+      <button id="svcSave" class="primary">保存本机服务配置</button>
+    </div>
+  </div>
+
+  <h2>版本与更新</h2>
+  <div class="card" id="updateCard">
+    <div class="row">
+      <div class="k"><b>检查 GitHub Release 更新</b><small id="updateStatus">正在读取版本信息…</small></div>
+      <button id="checkUpdate">检查更新</button>
+    </div>
+    <div id="updateBody" style="display:none">
+      <div class="row">
+        <div class="k"><b>版本对比</b><small id="updateMeta">—</small></div>
+        <span class="tag" id="updateTag">—</span>
+      </div>
+      <div class="row" id="updateNotesRow" style="display:none">
+        <div class="k" style="width:100%">
+          <b>更新说明</b>
+          <pre id="updateNotes" style="margin:6px 0 0;padding:9px;border-radius:6px;background:rgba(127,127,127,.12);white-space:pre-wrap;word-break:break-word;font:12px/1.55 ui-monospace,Consolas,'Microsoft YaHei',monospace;max-height:260px;overflow:auto">—</pre>
+        </div>
+      </div>
+      <div class="row">
+        <div class="k"><small id="updateHint">只读取 GitHub 公开的 Release 信息，不上传任何本机数据；本机服务可用时经它查询并缓存 10 分钟，否则由扩展直连 GitHub。</small></div>
+        <span style="display:flex;gap:8px;flex-shrink:0">
+          <button id="openRelease">打开发布页</button>
+          <button id="downloadService" class="primary" style="display:none">下载新版 exe</button>
+        </span>
+      </div>
+    </div>
   </div>
 
   <h2 data-i18n="secDiag">诊断</h2>
@@ -321,7 +393,7 @@
     <h2>调试日志 <span class="tag warn">debug 构建</span></h2>
     <div class="card">
       <div class="row">
-        <div class="k"><b>事件记录</b><small>点过的按钮、点击的下载链接、任务文件写入结果都在这里；最多保留 400 条</small></div>
+        <div class="k"><b>事件记录</b><small>点过的按钮、点击的下载链接、本机服务直连结果都在这里；最多保留 400 条</small></div>
         <span>
           <button id="dbgExport" class="primary">导出 .txt</button>
           <button id="dbgCopy">复制</button>
@@ -330,8 +402,8 @@
         </span>
       </div>
       <div class="row" style="margin-top:8px">
-        <div class="k"><b>分步自检</b><small>不经过点击，直接让后台写一个任务文件；用来区分「点击没上报」和「下载目录不对」</small></div>
-        <button id="dbgTestTask">测试写任务文件</button>
+        <div class="k"><b>分步自检</b><small>不经过点击，直接检查本机服务鉴权/就绪状态并拉取一次最新校验结果；用来区分「点击没上报」和「本机服务/密钥不对」</small></div>
+        <button id="dbgTestTask">测试本机服务直连</button>
       </div>
       <pre id="dbgLog" style="max-height:320px;overflow:auto;font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-all;margin:8px 0 0;padding:8px;border-radius:6px;background:rgba(127,127,127,.12)">（暂无）</pre>
     </div>

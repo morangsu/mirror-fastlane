@@ -7,10 +7,6 @@ const $ = id => document.getElementById(id);
 
 let expected = '';
 let actual = '';
-let dirHandle = null;
-let fileHandle = null;
-const FILE_KEY = 'outboxFile';
-let lastResults = [];
 let pollTimer = null;
 
 /* ------------------------------ 期望哈希 ------------------------------ */
@@ -59,23 +55,9 @@ $('fetchExpect').addEventListener('click', async () => {
     $('expectInfo').style.display = 'grid';
     dbg('verify', '取到期望哈希', { hash: expected, name: r.name, source: r.source });
 
-    // 顺带登记一次校验任务。下载器会把下载完全接走，浏览器既没有
-    // 页面点击事件、也没有 downloads 事件，扩展无从感知；但只要在这里填过
-    // 地址，本地脚本就能按文件名把落盘文件（含 foo_2.zip 这类副本）对回来。
-    const reg = await send('hash-task', {
-      url,
-      name: r.name || MFL.fileNameFromUrl(url) || '',
-      expected: r.hash,
-      source: r.source || '',
-      sourceKind: r.sourceKind || '',
-      repo: r.repo || '', tag: r.tag || '',
-      assetId: r.assetId || 0, size: r.size || 0,
-    });
-    dbg('verify', '登记自动校验任务', {
-      ok: !!(reg && reg.ok), name: r.name, reason: reg && (reg.reason || reg.error),
-    });
+    // 直连模式下不再登记任务文件：用户点击下载链接时，内容脚本会把期望哈希送到本机服务
     const tail = url !== raw ? '（镜像地址已还原为官方直链）' : '';
-    setExpectHint((reg && reg.ok ? '已取得期望哈希，并已登记自动校验' : '已取得期望哈希（任务登记失败）') + tail, !(reg && reg.ok));
+    setExpectHint('已取得期望哈希；点击下载链接时由本机服务自动校验' + tail, false);
     compare();
   } catch (e) {
     dbg('verify', '取哈希失败', String(e && e.message ? e.message : e));
@@ -183,6 +165,8 @@ const TRUST_META = {
   conflict: { text: '来源冲突', cls: 'tag fail', tip: '期望哈希与 GitHub API 不一致，文件可能被改过' },
   fail: { text: '哈希不符', cls: 'tag fail', tip: '本地文件哈希与期望值不一致，文件可能损坏或被篡改' },
   none: { text: '仅本地值', cls: 'tag muted', tip: '没拿到官方哈希，只算了本地值' },
+  error: { text: '未能校验', cls: 'tag warn', tip: '下载完成但未找到或无法读取落盘文件；稍后重试后会继续校验' },
+  'download-fail': { text: '下载失败', cls: 'tag fail', tip: 'Gopeed 报告本次下载未完成，未做哈希校验' },
 };
 
 function makeTrustBadge(trust) {
@@ -210,7 +194,9 @@ function renderResults(list) {
     const code = document.createElement('code');
     code.textContent = e.name;
     tdName.appendChild(code);
-    const badge = makeTrustBadge(e.trust);
+    // 下载失败的行 trust 为空，按 status=fail 兜底成“下载失败”标签，避免只剩文件名和时间
+    const badgeTrust = e.trust || (e.status === 'fail' ? 'download-fail' : '');
+    const badge = makeTrustBadge(badgeTrust);
     if (badge) tdName.appendChild(badge);
     const p = document.createElement('div');
     p.style.color = 'var(--muted)';
@@ -242,7 +228,6 @@ function renderResults(list) {
 
     body.appendChild(tr);
   }
-  lastResults = list;
 }
 
 async function loadHistory() {
@@ -271,6 +256,8 @@ function toast(msg) {
 
 $('reloadOutbox').addEventListener('click', async () => {
   dbg('ui', '校验页 → 刷新历史');
+  // 手动刷新时先把本机结果拉回来，而不是只看扩展里的旧缓存
+  await send('poll-outbox');
   await loadHistory();
   toast('已刷新本机校验历史');
 });
@@ -291,10 +278,10 @@ $('resultBody').addEventListener('click', ev => {
   const v = $('verdict');
   if (b.dataset.hash === expected) {
     v.className = 'verdict ok';
-    v.textContent = '脚本记录的哈希与期望值一致（' + b.dataset.name + '）';
+    v.textContent = '本机记录的哈希与期望值一致（' + b.dataset.name + '）';
   } else {
     v.className = 'verdict bad';
-    v.textContent = '脚本记录的哈希与期望值不一致（' + b.dataset.name + '）';
+    v.textContent = '本机记录的哈希与期望值不一致（' + b.dataset.name + '）';
   }
 });
 
@@ -302,11 +289,17 @@ $('resultBody').addEventListener('click', ev => {
 
 (async () => {
   dbg('ui', '校验页已打开');
-  await refreshState();
-  await loadHistory();
-  pollTimer = setInterval(() => {
-    if (document.visibilityState !== 'visible') return;
-    refreshState().catch(() => {});
-    loadHistory().catch(() => {});
+  const tick = async () => {
+    // 主动催一次结果回流，打开页面就能看到，不用等后台 1 分钟闹钟
+    await send('poll-outbox');
+    await refreshState();
+    await loadHistory();
+  };
+  await tick();
+  let busy = false;
+  pollTimer = setInterval(async () => {
+    if (document.visibilityState !== 'visible' || busy) return;
+    busy = true;
+    try { await tick(); } finally { busy = false; }
   }, 8000);
 })();

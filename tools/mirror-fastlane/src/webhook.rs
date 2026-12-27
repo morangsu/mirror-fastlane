@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -13,6 +13,26 @@ use crate::{log, write_outbox_line, MirrorStat, RecentEvent, State};
 
 const MAX_CONCURRENT: usize = 64;
 const CLIENT_HEADER: &str = "x-mfl-client";
+/// 拉起 Gopeed 后等待本机 API 就绪的上限；与扩展侧 /dispatch 的 25 秒超时配合
+const GOPEED_LAUNCH_WAIT_MS: u64 = 8000;
+/// 启动/结束 Gopeed 进程与巡检之间的互斥，避免并发点击拉起两份、或刚建任务就被巡检结束
+static GOPEED_LIFECYCLE: Mutex<()> = Mutex::new(());
+
+/// 统计正在处理中的 /dispatch 请求：有调度在途时不做空闲退出
+struct DispatchGuard<'a>(&'a AtomicUsize);
+
+impl<'a> DispatchGuard<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn is_extension_origin(origin: &str) -> bool {
     origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://")
@@ -173,20 +193,39 @@ pub struct Context {
     pub mirror_hosts: Vec<String>,
     pub no_net: bool,
     pub no_notify: bool,
-    pub config: Config,
-    pub intents: IntentStore,
-    pub state: State,
-    pub gopeed_api_ok: Arc<AtomicBool>,
+    /// config.json 路径：/config 保存后写回这里，与 exe 配置窗口/手工编辑共用同一份文件
+    pub config_file: PathBuf,
+    /// 运行期配置：/config 保存后在锁内热更新，下一次读取即生效（无需重启服务）
+    pub config: RwLock<Config>,
+    /// 意图表与状态各自加锁：网络请求、回源与 SHA-256 都在锁外执行，
+    /// 避免一次慢下载把 /status、/result 和下一次下载全串行住。
+    pub intents: Mutex<IntentStore>,
+    pub state: Mutex<State>,
+    pub gopeed_api_ok: AtomicBool,
+    /// 正在处理中的 /dispatch 数量（含等待 Gopeed 启动的冷启动阶段）
+    pub dispatch_active: AtomicUsize,
 }
 
 impl Context {
+    /// 当前生效配置的快照（字段少，克隆开销可忽略，也避免持锁跨网络调用）
+    pub fn cfg(&self) -> Config {
+        self.config.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn emit(&self, title: &str, body: &str) {
         crate::verify::notify(self.no_notify, title, body);
     }
 
-    fn save_all(&self) {
-        self.state.save(&self.state_file);
-        self.intents.save(&self.intent_file);
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_intents(&self) -> std::sync::MutexGuard<'_, IntentStore> {
+        self.intents.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn peek_intent(&self, task_id: &str) -> Option<Intent> {
+        self.lock_intents().intents.get(task_id).cloned()
     }
 }
 
@@ -222,19 +261,204 @@ fn gopeed_target(base: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-fn gopeed_api(ctx: &Context, method: &str, path: &str, body: &[u8]) -> Option<(u32, serde_json::Value)> {
-    let (host, port) = gopeed_target(&ctx.config.gopeed_api_url)?;
-    let mut headers = format!("X-Api-Token: {}\r\n", ctx.config.resolved_api_token());
+fn gopeed_api_timeout(
+    ctx: &Context, method: &str, path: &str, body: &[u8], timeout_ms: u32,
+) -> Option<(u32, serde_json::Value)> {
+    let cfg = ctx.cfg();
+    let (host, port) = gopeed_target(&cfg.gopeed_api_url)?;
+    let mut headers = format!("X-Api-Token: {}\r\n", cfg.resolved_api_token());
     if !body.is_empty() { headers.push_str("Content-Type: application/json\r\n"); }
-    let r = crate::platform::http_request(&host, port, false, method, path, &headers, body, 6000)?;
+    let r = crate::platform::http_request(&host, port, false, method, path, &headers, body, timeout_ms)?;
     let v = serde_json::from_slice::<serde_json::Value>(&r.body).ok()?;
     Some((r.status, v))
 }
 
-fn handle_dispatch(ctx: &mut Context, raw: &str, cors: &str) -> Vec<u8> {
-    if !ctx.config.direct_mode || !ctx.config.token_configured() {
+fn gopeed_api(ctx: &Context, method: &str, path: &str, body: &[u8]) -> Option<(u32, serde_json::Value)> {
+    gopeed_api_timeout(ctx, method, path, body, 6000)
+}
+
+fn gopeed_probe_ok(ctx: &Context, timeout_ms: u32) -> bool {
+    let ok = matches!(
+        gopeed_api_timeout(ctx, "GET", "/api/v1/info", &[], timeout_ms),
+        Some((st, ref v)) if (200..300).contains(&st)
+            && v.get("code").and_then(|c| c.as_i64()) == Some(0)
+    );
+    if !ok { ctx.gopeed_api_ok.store(false, Ordering::Relaxed); }
+    ok
+}
+
+fn wait_gopeed_api(ctx: &Context, total_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_millis(total_ms);
+    loop {
+        if gopeed_probe_ok(ctx, 800) {
+            ctx.gopeed_api_ok.store(true, Ordering::Relaxed);
+            return true;
+        }
+        if std::time::Instant::now() >= deadline { return false; }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// 确保 Gopeed API 可用：在线直接返回；不在线时按配置以 `--hidden` 拉起并等待就绪。
+/// 只拉起本服务配置/注册表指向的 gopeed.exe；已有 Gopeed 进程时绝不重复启动，
+/// 以免用户手动开的实例被第二个进程/端口冲突干扰。
+fn ensure_gopeed_ready(ctx: &Context) -> Result<(), &'static str> {
+    if gopeed_probe_ok(ctx, 1000) {
+        ctx.gopeed_api_ok.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+    if !ctx.cfg().gopeed_auto_launch {
+        return Err("gopeed-offline");
+    }
+    let _guard = GOPEED_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    if gopeed_probe_ok(ctx, 1000) {
+        ctx.gopeed_api_ok.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+
+    let managed_pid = {
+        let st = ctx.lock_state();
+        st.managed_pid
+    };
+    let pid;
+    let launched_now;
+    if managed_pid != 0 && crate::gopeed::is_gopeed_process(managed_pid) {
+        pid = managed_pid;
+        launched_now = false;
+    } else {
+        if managed_pid != 0 {
+            let mut st = ctx.lock_state();
+            if st.managed_pid == managed_pid {
+                st.managed_pid = 0;
+                st.managed_since = 0;
+                st.save(&ctx.state_file);
+            }
+        }
+        if crate::gopeed::any_gopeed_process() {
+            // 已有 Gopeed（例如用户手动打开、或 API 服务未开启）：等一小会儿，不重复拉起
+            if wait_gopeed_api(ctx, 2000) { return Ok(()); }
+            log(&ctx.log_file, "GOPEED launch skipped: process exists but API unreachable (check TCP API & token)");
+            return Err("gopeed-api-unreachable");
+        }
+        // 拉起前先把 config.json 的 API/令牌/Webhook 写入 Gopeed 数据库（Gopeed 未运行，离线改写安全），
+        // 这样即使 Gopeed 之前未开启 TCP API，本次启动后也能直接可用
+        let cfg_now = ctx.cfg();
+        let prep = crate::gopeed_setup::ensure_configured(&cfg_now, &ctx.log_file);
+        if prep.status == "configured" {
+            log(&ctx.log_file, &format!("GOPEED pre-launch config synced db={}", prep.db_path.as_deref().unwrap_or("<none>")));
+        } else if prep.status == "failed" {
+            log(&ctx.log_file, &format!("GOPEED pre-launch config sync failed: {}", prep.message));
+        }
+        let Some(exe) = crate::gopeed::resolve_gopeed_exe(&cfg_now.gopeed_path) else {
+            log(&ctx.log_file, "GOPEED launch failed: gopeed.exe not found (set gopeed_path in config.json)");
+            return Err("gopeed-path-not-found");
+        };
+        let Some(new_pid) = crate::gopeed::launch_hidden(&exe) else {
+            log(&ctx.log_file, &format!("GOPEED launch failed: {}", exe.display()));
+            return Err("gopeed-launch-failed");
+        };
+        pid = new_pid;
+        launched_now = true;
+        {
+            let mut st = ctx.lock_state();
+            st.managed_pid = pid;
+            st.managed_since = crate::now_ms();
+            st.save(&ctx.state_file);
+        }
+        log(&ctx.log_file, &format!("GOPEED launched pid={} exe={}", pid, exe.display()));
+    }
+
+    let started = std::time::Instant::now();
+    if wait_gopeed_api(ctx, GOPEED_LAUNCH_WAIT_MS) {
+        log(&ctx.log_file, &format!("GOPEED ready pid={} after {}ms", pid, started.elapsed().as_millis()));
+        return Ok(());
+    }
+    ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+    log(&ctx.log_file, &format!("GOPEED start timeout pid={} after {}ms", pid, GOPEED_LAUNCH_WAIT_MS));
+    if launched_now {
+        let dead = crate::gopeed::terminate_process(pid);
+        {
+            let mut st = ctx.lock_state();
+            if st.managed_pid == pid {
+                st.managed_pid = 0;
+                st.managed_since = 0;
+                st.save(&ctx.state_file);
+            }
+        }
+        log(&ctx.log_file, &format!("GOPEED launch cleanup pid={} terminated={}", pid, dead));
+        // 首次启动的 Gopeed 刚创建好默认数据库（API 默认关闭）：立刻离线写入配置，
+        // 让用户下一次点击下载无需等待/无需手动设置
+        let cfg_after = ctx.cfg();
+        let rep = crate::gopeed_setup::ensure_configured(&cfg_after, &ctx.log_file);
+        if rep.ok() {
+            log(&ctx.log_file, &format!("GOPEED 首次启动后已自动写入配置 status={}，下次下载将直接可用", rep.status));
+        }
+    }
+    Err("gopeed-start-timeout")
+}
+
+/// 返回仍存活且由本服务拉起的 Gopeed PID；不在托管、已退出、有调度在途时返回 None。
+fn managed_live_pid(ctx: &Context) -> Option<u32> {
+    if !ctx.cfg().gopeed_auto_exit { return None; }
+    let pid = ctx.lock_state().managed_pid;
+    if pid == 0 { return None; }
+    if ctx.dispatch_active.load(Ordering::SeqCst) > 0 { return None; }
+    if !crate::gopeed::is_gopeed_process(pid) {
+        let mut st = ctx.lock_state();
+        if st.managed_pid == pid {
+            st.managed_pid = 0;
+            st.managed_since = 0;
+            st.save(&ctx.state_file);
+        }
+        return None;
+    }
+    Some(pid)
+}
+
+/// 若 Gopeed 是本服务拉起且没有未完成任务，就结束它。只处理托管进程，
+/// 用户手动启动的 Gopeed、或并非所有任务都到终态时一律不动。
+pub fn maybe_exit_idle_gopeed(ctx: &Context, reason: &str) {
+    if !ctx.cfg().gopeed_auto_exit { return; }
+    let _guard = GOPEED_LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pid) = managed_live_pid(ctx) else { return };
+    let idle = match gopeed_api(ctx, "GET", "/api/v1/tasks", &[]) {
+        Some((st, v)) if (200..300).contains(&st) => crate::gopeed::classify_tasks_response(&v),
+        _ => return, // API 不可达时无法确认空闲，留给下一轮巡检
+    };
+    if idle != crate::gopeed::IdleState::Idle { return; }
+    // 查询任务列表期间可能有新的下载调度进来
+    if ctx.dispatch_active.load(Ordering::SeqCst) > 0 { return; }
+    if managed_live_pid(ctx) != Some(pid) { return; }
+    let dead = crate::gopeed::terminate_process(pid);
+    if dead {
+        let mut st = ctx.lock_state();
+        if st.managed_pid == pid {
+            st.managed_pid = 0;
+            st.managed_since = 0;
+            st.save(&ctx.state_file);
+        }
+        ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+    }
+    log(&ctx.log_file, &format!("GOPEED auto-exit pid={} reason={} terminated={}", pid, reason, dead));
+}
+
+fn spawn_idle_exit_check(ctx: &Arc<Context>, delay_ms: u64, reason: &'static str) {
+    if !ctx.cfg().gopeed_auto_exit { return; }
+    if ctx.lock_state().managed_pid == 0 { return; }
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(delay_ms));
+        maybe_exit_idle_gopeed(&ctx, reason);
+    });
+}
+
+fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
+    let cfg = ctx.cfg();
+    if !cfg.direct_mode || !cfg.token_configured() {
         return json_err("403 Forbidden", "direct mode disabled", cors);
     }
+    // 从校验载荷到创建任务结束都算“调度在途”，期间不允许空闲退出结束 Gopeed
+    let _dispatch = DispatchGuard::new(&ctx.dispatch_active);
     let Ok(req) = serde_json::from_str::<DispatchRequest>(raw) else {
         return json_err("400 Bad Request", "invalid dispatch payload", cors);
     };
@@ -245,10 +469,16 @@ fn handle_dispatch(ctx: &mut Context, raw: &str, cors: &str) -> Vec<u8> {
     if !req.expected.is_empty() && (req.expected.len() != 64 || !req.expected.chars().all(|c| c.is_ascii_hexdigit())) {
         return json_err("400 Bad Request", "invalid expected hash", cors);
     }
-    let dl_dir = if ctx.config.download_dir.trim().is_empty() {
+    let dl_dir = if cfg.download_dir.trim().is_empty() {
         ctx.download_dir.to_string_lossy().to_string()
-    } else { ctx.config.download_dir.clone() };
+    } else { cfg.download_dir.clone() };
     let opts = format!("{{\"path\":{}}}", serde_json::to_string(&dl_dir).unwrap_or_default());
+
+    // Gopeed 未运行时按需以 --hidden 拉起；失败则回 502，由扩展恢复浏览器原生下载
+    if let Err(reason) = ensure_gopeed_ready(ctx) {
+        log(&ctx.log_file, &format!("DISPATCH aborted: {} (gopeed not ready)", reason));
+        return json_err("502 Bad Gateway", reason, cors);
+    }
 
     let resolve_body = format!("{{\"req\":{{\"url\":{}}},\"opts\":{}}}",
         serde_json::to_string(url).unwrap_or_default(), opts);
@@ -284,26 +514,201 @@ fn handle_dispatch(ctx: &mut Context, raw: &str, cors: &str) -> Vec<u8> {
     };
     ctx.gopeed_api_ok.store(true, Ordering::Relaxed);
 
-    ctx.intents.put(Intent {
-        task_id: task_id.clone(), name, url: url.to_string(),
-        expected: req.expected.to_ascii_lowercase(), source: req.source,
-        repo: req.repo, tag: req.tag, asset_id: req.asset_id, size: req.size,
-        ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
-    });
-    ctx.save_all();
+    {
+        // 只有登记意图时短暂加锁，Gopeed 的 resolve / tasks 网络调用全程在锁外
+        let mut store = ctx.lock_intents();
+        store.put(Intent {
+            task_id: task_id.clone(), name, url: url.to_string(),
+            expected: req.expected.to_ascii_lowercase(), source: req.source,
+            repo: req.repo, tag: req.tag, asset_id: req.asset_id, size: req.size,
+            ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
+        });
+        store.save(&ctx.intent_file);
+    }
     log(&ctx.log_file, &format!("DISPATCH ok task_id={}", task_id));
     json_ok(&serde_json::json!({"taskId": task_id}), cors)
 }
 
+/// 当前配置 + 运行态，供扩展设置页与 exe 配置窗口（GET /config）读取。
+/// 令牌只回「是否已配置」，绝不回传明文或 DPAPI 密文。
+fn config_view(ctx: &Context, cfg: &Config, saved: bool) -> serde_json::Value {
+    let resolved = crate::gopeed::resolve_gopeed_exe(&cfg.gopeed_path);
+    let detected = crate::gopeed::resolve_gopeed_exe("");
+    let effective_dir = if cfg.download_dir.trim().is_empty() {
+        ctx.download_dir.clone()
+    } else {
+        PathBuf::from(cfg.download_dir.trim())
+    };
+    serde_json::json!({
+        "ok": true,
+        "saved": saved,
+        "configFile": ctx.config_file.to_string_lossy(),
+        "gopeedPath": cfg.gopeed_path,
+        "gopeedResolved": resolved.map(|p| p.to_string_lossy().to_string()),
+        "gopeedDetected": detected.map(|p| p.to_string_lossy().to_string()),
+        "gopeedAutoLaunch": cfg.gopeed_auto_launch,
+        "gopeedAutoExit": cfg.gopeed_auto_exit,
+        "startupToast": cfg.startup_toast,
+        "downloadDir": cfg.download_dir,
+        "effectiveDownloadDir": effective_dir.to_string_lossy(),
+        "gopeedApiUrl": cfg.gopeed_api_url,
+        "apiTokenConfigured": cfg.token_configured(),
+        "ready": cfg.direct_mode && cfg.token_configured() && cfg.secret_configured(),
+        "directMode": cfg.direct_mode,
+        "gopeedApiOk": ctx.gopeed_api_ok.load(Ordering::Relaxed),
+    })
+}
+
+/// POST /config 的白名单补丁字段（camelCase 与 snake_case 都接受）。
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ConfigPatch {
+    #[serde(default, alias = "gopeedPath")]
+    pub gopeed_path: Option<String>,
+    #[serde(default, alias = "gopeedAutoLaunch")]
+    pub gopeed_auto_launch: Option<bool>,
+    #[serde(default, alias = "gopeedAutoExit")]
+    pub gopeed_auto_exit: Option<bool>,
+    #[serde(default, alias = "startupToast")]
+    pub startup_toast: Option<bool>,
+    #[serde(default, alias = "downloadDir")]
+    pub download_dir: Option<String>,
+    #[serde(default, alias = "gopeedApiUrl")]
+    pub gopeed_api_url: Option<String>,
+    #[serde(default, alias = "apiToken")]
+    pub api_token: Option<String>,
+}
+
+/// 校验并应用补丁；任一字段非法则整体不生效（返回给客户端 400）。
+/// 令牌只允许写入：非空才更新，明文先转 DPAPI 密文；空串表示保持不变。
+pub fn apply_config_patch(cfg: &mut Config, patch: &ConfigPatch) -> Result<(), String> {
+    if let Some(raw) = &patch.gopeed_path {
+        let p = raw.trim().trim_matches('"').trim().to_string();
+        if !p.is_empty() && !PathBuf::from(&p).is_file() {
+            return Err("gopeed-path-not-found".into());
+        }
+        cfg.gopeed_path = p;
+    }
+    if let Some(v) = patch.gopeed_auto_launch {
+        cfg.gopeed_auto_launch = v;
+    }
+    if let Some(v) = patch.gopeed_auto_exit {
+        cfg.gopeed_auto_exit = v;
+    }
+    if let Some(v) = patch.startup_toast {
+        cfg.startup_toast = v;
+    }
+    if let Some(raw) = &patch.download_dir {
+        let d = raw.trim().to_string();
+        if !d.is_empty() && !PathBuf::from(&d).is_dir() {
+            return Err("download-dir-not-found".into());
+        }
+        cfg.download_dir = d;
+    }
+    if let Some(raw) = &patch.gopeed_api_url {
+        let u = raw.trim().trim_end_matches('/').to_string();
+        let u = if u.is_empty() { "http://127.0.0.1:9999".to_string() } else { u };
+        let host = host_of(&u);
+        let scheme_ok = u.starts_with("http://");
+        let host_ok = matches!(host.as_str(), "127.0.0.1" | "localhost");
+        if !scheme_ok || !host_ok || u.len() > 200 {
+            return Err("invalid-gopeed-api-url".into());
+        }
+        cfg.gopeed_api_url = u;
+    }
+    if let Some(raw) = &patch.api_token {
+        let t = raw.trim();
+        if !t.is_empty() {
+            if t.len() < 8 || t.len() > 512 || t.chars().any(|c| c.is_whitespace()) || t.starts_with("dpapi:") {
+                return Err("invalid-api-token".into());
+            }
+            cfg.api_token = match crate::platform::dpapi_protect(t) {
+                Some(enc) => format!("dpapi:{}", enc),
+                None => t.to_string(),
+            };
+        }
+    }
+    Ok(())
+}
+
+fn handle_config_get(ctx: &Context, cors: &str) -> Vec<u8> {
+    let cfg = ctx.cfg();
+    json_ok(&config_view(ctx, &cfg, false), cors)
+}
+
+fn handle_config_post(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
+    let patch: ConfigPatch = match serde_json::from_str(raw) {
+        Ok(p) => p,
+        Err(_) => return json_err("400 Bad Request", "invalid config payload", cors),
+    };
+    let mut cfg = ctx.cfg();
+    if let Err(reason) = apply_config_patch(&mut cfg, &patch) {
+        return json_err("400 Bad Request", &reason, cors);
+    }
+    if let Err(e) = cfg.save(&ctx.config_file) {
+        log(&ctx.log_file, &format!("CONFIG save failed: {}", e));
+        return json_err("500 Internal Server Error", "save config failed", cors);
+    }
+    *ctx.config.write().unwrap_or_else(|e| e.into_inner()) = cfg.clone();
+    crate::gopeed_setup::mark_dirty();
+    log(&ctx.log_file, &format!(
+        "CONFIG updated gopeed_path={} gopeed_auto_launch={} gopeed_auto_exit={} startup_toast={} download_dir={} gopeed_api_url={} api_token_set={}",
+        if cfg.gopeed_path.is_empty() { "<auto>" } else { cfg.gopeed_path.as_str() },
+        cfg.gopeed_auto_launch,
+        cfg.gopeed_auto_exit,
+        cfg.startup_toast,
+        if cfg.download_dir.is_empty() { "<default>" } else { cfg.download_dir.as_str() },
+        cfg.gopeed_api_url,
+        patch.api_token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false),
+    ));
+    json_ok(&config_view(ctx, &cfg, true), cors)
+}
+
 fn handle_status(ctx: &Context, cors: &str) -> Vec<u8> {
+    let cfg = ctx.cfg();
+    let hint = crate::update::status_hint();
+    let (latest, update_available) = match hint {
+        Some((latest, has)) => (Some(latest), has),
+        None => (None, false),
+    };
     json_ok(&serde_json::json!({
         "name": "Mirror Fastlane",
-        "version": "1.0.0",
-        "ready": ctx.config.direct_mode && ctx.config.token_configured() && ctx.config.secret_configured(),
-        "directMode": ctx.config.direct_mode,
-        "tokenConfigured": ctx.config.token_configured(),
-        "needsSecret": !ctx.config.secret_configured(),
+        "version": crate::browser_ext::wanted_version(),
+        "ready": cfg.direct_mode && cfg.token_configured() && cfg.secret_configured(),
+        "directMode": cfg.direct_mode,
+        "tokenConfigured": cfg.token_configured(),
+        "needsSecret": !cfg.secret_configured(),
         "gopeedApiOk": ctx.gopeed_api_ok.load(Ordering::Relaxed),
+        "latestVersion": latest,
+        "updateAvailable": update_available,
+    }), cors)
+}
+
+/// `GET /update`：向 GitHub 查询最新 Release 并返回更新报告（`?force=1` 强制刷新）。
+/// 需要 X-MFL-Client 鉴权；无网络/限额时返回 200 + `ok:false`，由界面展示错误与发布页链接。
+fn handle_update(ctx: &Context, path: &str, cors: &str) -> Vec<u8> {
+    let force = path
+        .split('?')
+        .nth(1)
+        .map(|q| q.split('&').any(|kv| kv == "force=1" || kv == "force=true"))
+        .unwrap_or(false);
+    let rep = crate::update::check(force, Some(&ctx.log_file));
+    json_ok(&rep, cors)
+}
+
+/// `POST /pair`：仅允许扩展来源（浏览器自动带 Origin）获取本机服务密钥，
+/// 让用户不必手动把 client_secret 从 exe 复制到扩展设置页。公网网页因 Origin
+/// 校验被拒；无 Origin 的请求（curl 等本机进程）也不能拿到。
+fn handle_pair(ctx: &Context, cors: &str) -> Vec<u8> {
+    let cfg = ctx.cfg();
+    let secret = cfg.client_secret.trim();
+    if secret.is_empty() {
+        return json_err("503 Service Unavailable", "secret not configured", cors);
+    }
+    log(&ctx.log_file, "PAIR client secret delivered to extension origin");
+    json_ok(&serde_json::json!({
+        "ok": true,
+        "secret": secret,
+        "host": format!("http://127.0.0.1:{}", if cfg.port == 0 { 19317 } else { cfg.port }),
     }), cors)
 }
 
@@ -311,10 +716,93 @@ fn handle_results(ctx: &Context, query: &str, cors: &str) -> Vec<u8> {
     let since = query.split('?').nth(1).unwrap_or("")
         .split('&').find_map(|kv| kv.strip_prefix("since="))
         .and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-    json_ok(&ctx.intents.results_since(since), cors)
+    let list: Vec<ResultEntry> = {
+        let store = ctx.lock_intents();
+        store.results_since(since).into_iter().cloned().collect()
+    };
+    json_ok(&list, cors)
 }
 
-pub fn handle_event(ctx: &mut Context, raw: &str) -> String {
+fn is_ready_file(p: &std::path::Path) -> bool {
+    p.is_file() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// Gopeed 遇到同名文件时可能把落盘名改成 `foo (1).zip`；按同目录 + 同主名 + 新写入时间找回
+fn is_renamed_variant(name: &str, stem: &str, ext: &str) -> bool {
+    if !name.ends_with(ext) { return false; }
+    let mid = &name[..name.len() - ext.len()];
+    let Some(rest) = mid.strip_prefix(stem) else { return false; };
+    let rest = rest.trim();
+    if rest.is_empty() { return false; }
+    let digits = if let Some(s) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        s.trim()
+    } else if let Some(s) = rest.strip_prefix('_').or_else(|| rest.strip_prefix('-')) {
+        s.trim()
+    } else { return false; };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn find_renamed_file(exact: &std::path::Path, intent_ts: i64) -> Option<PathBuf> {
+    let dir = exact.parent()?;
+    let target = exact.file_name()?.to_string_lossy().to_string();
+    let dot = target.rfind('.')?;
+    if dot == 0 { return None; }
+    let (stem, ext) = target.split_at(dot);
+    let min_mtime = if intent_ts > 0 { intent_ts - 120_000 } else { 0 };
+    let mut best: Option<(i64, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_renamed_variant(&name, stem, ext) { continue; }
+        let path = entry.path();
+        if !is_ready_file(&path) { continue; }
+        let mt = crate::file_mtime_ms(&path);
+        if min_mtime > 0 && mt + 2000 < min_mtime { continue; }
+        if best.as_ref().map(|(t, _)| mt > *t).unwrap_or(true) {
+            best = Some((mt, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn resolve_download_file(
+    task: &WebhookTask, intent: &Intent, tries: u32,
+) -> Option<PathBuf> {
+    let exact = task_file_path(task)?;
+    for _ in 0..tries {
+        if is_ready_file(&exact) { return Some(exact); }
+        thread::sleep(Duration::from_millis(200));
+    }
+    if is_ready_file(&exact) { return Some(exact); }
+    find_renamed_file(&exact, intent.ts)
+}
+
+fn push_unverified_result(ctx: &Context, task_id: &str, name: &str) {
+    // 同一任务反复失败只保留一条“未能校验”，不刷屏
+    let mut store = ctx.lock_intents();
+    let dup = !task_id.is_empty()
+        && store.results.iter().any(|r| r.task_id == task_id && r.trust == "error");
+    if !dup {
+        store.push_result(ResultEntry {
+            task_id: task_id.to_string(),
+            name: name.to_string(),
+            actual: String::new(),
+            state: "fail".into(),
+            trust: "error".into(),
+            ts: crate::now_ms(),
+        });
+    }
+    store.save(&ctx.intent_file);
+}
+
+fn done_seen(ctx: &Context, task_id: &str) -> bool {
+    !task_id.is_empty() && ctx.lock_state().done_ids.iter().any(|x| x == task_id)
+}
+
+pub fn handle_event(ctx: &Context, raw: &str) -> String {
+    handle_event_inner(ctx, raw, 15)
+}
+
+fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
     let Ok(ev) = serde_json::from_str::<WebhookEvent>(raw) else {
         return "bad-payload".into();
     };
@@ -327,17 +815,20 @@ pub fn handle_event(ctx: &mut Context, raw: &str) -> String {
     let url = if task.meta.req.url.is_empty() { raw_url.clone() } else { task.meta.req.url.clone() };
     let host = host_of(&url);
     let task_id = task.id.clone();
-    let intent = if task_id.is_empty() { None } else { ctx.intents.take(&task_id) };
-    if intent.is_none() {
-        return "no-intent".into();
-    }
     let ts = if ev.time > 0 { ev.time } else { crate::now_ms() };
     let name = if !task.meta.opts.name.is_empty() { task.meta.opts.name.clone() }
         else { task.name.clone() };
-    ctx.state.updated_at = ts;
+
+    // 只读取意图，不提前删除：校验失败或下载失败时要留着，等 Gopeed 重试或补发事件继续校验
+    let Some(intent) = (if task_id.is_empty() { None } else { ctx.peek_intent(&task_id) }) else {
+        if ev.event == "DOWNLOAD_DONE" && done_seen(ctx, &task_id) {
+            return "duplicate".into();
+        }
+        return "no-intent".into();
+    };
 
     if ev.event == "DOWNLOAD_ERROR" {
-        if !task_id.is_empty() && ctx.state.error_ids.iter().any(|x| x == &task_id) {
+        if !task_id.is_empty() && ctx.lock_state().error_ids.iter().any(|x| x == &task_id) {
             return "duplicate".into();
         }
         let file_path = task_file_path(&task);
@@ -345,65 +836,89 @@ pub fn handle_event(ctx: &mut Context, raw: &str) -> String {
             .unwrap_or_else(|| "<下载失败>".into());
         write_outbox_line(&ctx.outbox, &path_str, "", "fail", "");
         ctx.emit("下载失败", "本次下载未完成，未做哈希校验");
-        State::push_id(&mut ctx.state.error_ids, &task_id);
-        if ctx.mirror_hosts.iter().any(|m| m == &host) {
-            let m = ctx.state.mirrors.entry(host.clone()).or_insert_with(MirrorStat::default);
-            m.failures += 1;
-            m.last_at = ts;
-            m.last_name = name.clone();
-            m.last_url = url.clone();
+        {
+            let mut st = ctx.lock_state();
+            st.updated_at = ts;
+            State::push_id(&mut st.error_ids, &task_id);
+            if ctx.mirror_hosts.iter().any(|m| m == &host) {
+                let m = st.mirrors.entry(host.clone()).or_insert_with(MirrorStat::default);
+                m.failures += 1;
+                m.last_at = ts;
+                m.last_name = name.clone();
+                m.last_url = url.clone();
+            }
+            st.push_recent(RecentEvent { ts, event: ev.event.clone(), name: name.clone(), host: host.clone(), url });
+            st.save(&ctx.state_file);
         }
-        ctx.state.push_recent(RecentEvent { ts, event: ev.event.clone(), name: name.clone(), host: host.clone(), url });
-        ctx.intents.push_result(ResultEntry { task_id: task_id.clone(), name: name.clone(),
-            actual: String::new(), state: "fail".into(), trust: String::new(), ts });
-        ctx.save_all();
+        // 推一条“下载失败”结果给扩展，但保留意图：重试成功后同一 task.id 仍可校验
+        {
+            let mut store = ctx.lock_intents();
+            store.push_result(ResultEntry {
+                task_id: task_id.clone(), name: name.clone(), actual: String::new(),
+                state: "fail".into(), trust: String::new(), ts,
+            });
+            store.save(&ctx.intent_file);
+        }
         log(&ctx.log_file, &format!("DOWNLOAD_ERROR written task={} host={} outbox={}", task_id, host, path_str));
         return "written".into();
     }
 
     // DOWNLOAD_DONE
-    if !task_id.is_empty() && ctx.state.done_ids.iter().any(|x| x == &task_id) {
-        return "duplicate".into();
-    }
-    if ctx.mirror_hosts.iter().any(|m| m == &host) {
-        let m = ctx.state.mirrors.entry(host.clone()).or_insert_with(MirrorStat::default);
-        m.failures = 0;
-        m.last_success_at = ts;
-    }
-    State::push_id(&mut ctx.state.done_ids, &task_id);
-    ctx.state.push_recent(RecentEvent { ts, event: ev.event.clone(), name: name.clone(), host: host.clone(), url });
-    ctx.save_all();
-
-    let Some(file_path) = task_file_path(&task) else {
-        log(&ctx.log_file, "DOWNLOAD_DONE done-no-path");
-        return "done-no-path".into();
-    };
-    for _ in 0..15 {
-        if file_path.is_file() && std::fs::metadata(&file_path).map(|m| m.len() > 0).unwrap_or(false) { break; }
-        thread::sleep(Duration::from_millis(200));
-    }
-    if !file_path.is_file() {
-        log(&ctx.log_file, &format!("DONE skipped (file not ready) {}", file_path.display()));
-        return "done-no-file".into();
-    }
-    let i = intent.as_ref().unwrap();
-    let outcome = crate::verify::verify_with_intent(&file_path, &i.name, i, &ctx.outbox,
-        ctx.token_file.as_deref(), &ctx.default_token_file, &ctx.log_file, ctx.no_net, ctx.no_notify);
-    let (actual, state, trust) = match &outcome {
-        Some(o) => (o.actual.clone(),
-            if matches!(o.trust.verdict.as_str(), "fail" | "conflict") { o.trust.verdict.clone() } else { "ok".into() },
-            o.trust.verdict.clone()),
-        None => (String::new(), String::new(), String::new()),
-    };
-    if outcome.is_some() {
-        ctx.intents.push_result(ResultEntry { task_id: task_id.clone(), name: name.clone(),
-            actual, state, trust: trust.clone(), ts: crate::now_ms() });
-        ctx.save_all();
-        log(&ctx.log_file, &format!("DONE hook {} ({}) source=intent", file_path.display(), trust));
+    let already_done = done_seen(ctx, &task_id);
+    if !already_done {
+        let mut st = ctx.lock_state();
+        st.updated_at = ts;
+        if ctx.mirror_hosts.iter().any(|m| m == &host) {
+            let m = st.mirrors.entry(host.clone()).or_insert_with(MirrorStat::default);
+            m.failures = 0;
+            m.last_success_at = ts;
+        }
+        State::push_id(&mut st.done_ids, &task_id);
+        st.push_recent(RecentEvent { ts, event: ev.event.clone(), name: name.clone(), host: host.clone(), url });
+        st.save(&ctx.state_file);
     } else {
-        log(&ctx.log_file, &format!("DONE hook skipped (no task) {}", file_path.display()));
+        log(&ctx.log_file, &format!("DOWNLOAD_DONE retry verify task={}", task_id));
     }
-    "done".into()
+
+    let Some(file_path) = resolve_download_file(&task, &intent, wait_tries) else {
+        push_unverified_result(ctx, &task_id, &name);
+        ctx.emit("未能完成校验", "下载已完成，但未找到落盘文件；可在 Gopeed 重试或手动比对");
+        log(&ctx.log_file, &format!("DONE skipped (file not ready) task={} name={}", task_id, name));
+        return "done-no-file".into();
+    };
+    let exact = task_file_path(&task);
+    if exact.as_deref() != Some(file_path.as_path()) {
+        log(&ctx.log_file, &format!("DONE resolved renamed file {}", file_path.display()));
+    }
+
+    // SHA-256、回源 GitHub API 与通知都在锁外执行，多个下载同时完成互不阻塞
+    let outcome = crate::verify::verify_with_intent(&file_path, &intent.name, &intent, &ctx.outbox,
+        ctx.token_file.as_deref(), &ctx.default_token_file, &ctx.log_file, ctx.no_net, ctx.no_notify);
+    match outcome {
+        Some(o) => {
+            let state = if matches!(o.trust.verdict.as_str(), "fail" | "conflict") {
+                o.trust.verdict.clone()
+            } else { "ok".into() };
+            {
+                let mut store = ctx.lock_intents();
+                store.take(&task_id);
+                store.push_result(ResultEntry {
+                    task_id: task_id.clone(), name: name.clone(),
+                    actual: o.actual, state, trust: o.trust.verdict.clone(), ts: crate::now_ms(),
+                });
+                store.save(&ctx.intent_file);
+            }
+            log(&ctx.log_file, &format!("DONE hook {} ({}) source=intent", file_path.display(), o.trust.verdict));
+            "done".into()
+        }
+        None => {
+            // 校验没跑成也必须回流一条结果，否则扩展一直停在“等待本次校验…”
+            push_unverified_result(ctx, &task_id, &name);
+            ctx.emit("未能完成校验", "下载已完成，但文件读取失败；请稍后重试或手动比对");
+            log(&ctx.log_file, &format!("DONE hook failed (hash unreadable) {}", file_path.display()));
+            "done-verify-failed".into()
+        }
+    }
 }
 
 fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, String, String)> {
@@ -444,7 +959,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String
     Some((method, path, body, head))
 }
 
-fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Mutex<Context>>) {
+fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Context>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let Some((method, path, body, head)) = read_http_request(&mut stream) else { return };
@@ -459,38 +974,132 @@ fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Mutex<Context>>) {
         }
     }
     let cors = cors_for_origin(origin.as_deref());
-    let ext_endpoint = path.starts_with("/status") || path.starts_with("/result") || path.starts_with("/dispatch");
-    let secret_ok = match ctx.lock() {
-        Ok(c) => secret_matches(c.config.client_secret.trim(), &client),
-        Err(_) => false,
-    };
+    let ext_endpoint = path.starts_with("/status")
+        || path.starts_with("/result")
+        || path.starts_with("/dispatch")
+        || path.starts_with("/update")
+        || path.starts_with("/config");
+    let secret_ok = secret_matches(ctx.cfg().client_secret.trim(), &client);
+    let pair_origin_ok = matches!(&origin, Some(o) if is_extension_origin(o));
 
+    let mut after_write: Option<(u64, &'static str)> = None;
     let resp = if method == "OPTIONS" {
         if origin.is_some() { response("204 No Content", "", &cors, "") }
         else { response("403 Forbidden", "origin required", "", "") }
+    } else if method == "POST" && path.starts_with("/pair") {
+        if pair_origin_ok {
+            handle_pair(&ctx, &cors)
+        } else {
+            json_err("403 Forbidden", "extension origin required", "")
+        }
     } else if ext_endpoint && !secret_ok {
         json_err("401 Unauthorized", "invalid client secret", &cors)
     } else if method == "GET" && path.starts_with("/status") {
-        match ctx.lock() { Ok(c) => handle_status(&c, &cors), Err(_) => json_err("500 Internal Server Error", "lock", &cors) }
+        handle_status(&ctx, &cors)
+    } else if method == "GET" && path.starts_with("/update") {
+        handle_update(&ctx, &path, &cors)
     } else if method == "GET" && path.starts_with("/result") {
-        match ctx.lock() { Ok(c) => handle_results(&c, &path, &cors), Err(_) => json_err("500 Internal Server Error", "lock", &cors) }
+        handle_results(&ctx, &path, &cors)
+    } else if method == "GET" && path.starts_with("/config") {
+        handle_config_get(&ctx, &cors)
+    } else if method == "POST" && path.starts_with("/config") {
+        handle_config_post(&ctx, &body, &cors)
     } else if method == "POST" && path.starts_with("/dispatch") {
-        match ctx.lock() { Ok(mut c) => handle_dispatch(&mut c, &body, &cors), Err(_) => json_err("500 Internal Server Error", "lock", &cors) }
+        let r = handle_dispatch(&ctx, &body, &cors);
+        if !r.starts_with(b"HTTP/1.1 200") {
+            // 调度失败（如刚拉起 Gopeed 却创建任务失败）也要检查是否应回收空闲进程
+            after_write = Some((1800, "dispatch-failed"));
+        }
+        r
     } else if method == "POST" {
-        let reason = match ctx.lock() { Ok(mut c) => handle_event(&mut c, &body), Err(_) => "lock-error".into() };
+        let reason = handle_event(&ctx, &body);
         let _ = reason;
+        // 先回 200，再延迟检查是否所有任务都已结束，避免在 webhook 请求未返回时结束 Gopeed
+        after_write = Some((1500, "webhook"));
         response("200 OK", "ok", &cors, "")
     } else {
         response("405 Method Not Allowed", "POST only", &cors, "")
     };
     let _ = stream.write_all(&resp);
+    if let Some((delay, reason)) = after_write {
+        spawn_idle_exit_check(&ctx, delay, reason);
+    }
 }
 
 pub fn serve(ctx: Context, port: u16) -> std::io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", port))?;
-    log(&ctx.log_file, &format!("listening http://127.0.0.1:{} outbox={} mirrors={}",
-        port, ctx.outbox.display(), ctx.mirror_hosts.len()));
-    let ctx = Arc::new(Mutex::new(ctx));
+    // 升级/重启计划任务时旧进程释放 19317 端口可能慢半拍；短暂重试避免误退出
+    let mut listener = None;
+    let mut last_err = None;
+    for attempt in 0..25 {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => { listener = Some(l); break; }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 24 { thread::sleep(Duration::from_millis(300)); }
+            }
+        }
+    }
+    let Some(listener) = listener else {
+        let e = last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "bind failed"));
+        log(&ctx.log_file, &format!("serve failed: cannot bind 127.0.0.1:{}: {}", port, e));
+        return Err(e);
+    };
+    let cfg0 = ctx.cfg();
+    let exe_hint = crate::gopeed::resolve_gopeed_exe(&cfg0.gopeed_path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "<not found>".into());
+    log(&ctx.log_file, &format!(
+        "listening http://127.0.0.1:{} outbox={} mirrors={} (log rotates at {} B, {} backups) gopeed_auto_launch={} gopeed_auto_exit={} gopeed_exe={} startup_toast={}",
+        port, ctx.outbox.display(), ctx.mirror_hosts.len(), crate::LOG_MAX_BYTES, crate::LOG_BACKUPS,
+        cfg0.gopeed_auto_launch, cfg0.gopeed_auto_exit, exe_hint, cfg0.startup_toast));
+    let ctx = Arc::new(ctx);
+    // 后台同步 Gopeed 配置：服务启动时先对齐一次；之后当 config 变更（mark_dirty）或
+    // Gopeed 退出后仍未同步时重试。Gopeed 运行中绝不改写数据库，避免打断任务/损坏文件。
+    {
+        let sctx = ctx.clone();
+        thread::spawn(move || {
+            let mut done_gen = 0u64;
+            let mut last_note = String::new();
+            loop {
+                let gen = crate::gopeed_setup::dirty_generation();
+                if gen != done_gen && !crate::gopeed::any_gopeed_process() {
+                    let cfg = sctx.cfg();
+                    let rep = crate::gopeed_setup::ensure_configured(&cfg, &sctx.log_file);
+                    if rep.ok() {
+                        done_gen = gen;
+                        if rep.status == "configured" {
+                            log(&sctx.log_file, &format!(
+                                "GOPEED 后台自动配置完成 db={} fields={}",
+                                rep.db_path.as_deref().unwrap_or("<none>"),
+                                rep.changed.join(",")
+                            ));
+                        }
+                        last_note.clear();
+                    } else if last_note != rep.status {
+                        log(&sctx.log_file, &format!("GOPEED 后台同步暂未完成 status={} msg={}", rep.status, rep.message));
+                        last_note = rep.status.clone();
+                    }
+                }
+                thread::sleep(Duration::from_secs(20));
+            }
+        });
+    }
+    // 启动后预查一次更新：让设置窗口和扩展弹窗打开时能立刻从 /update 或 /status 拿到缓存结果
+    {
+        let uctx = ctx.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(3));
+            let _ = crate::update::check(true, Some(&uctx.log_file));
+        });
+    }
+    // 空闲巡检兜底：webhook 丢失、调度失败或用户手动另建任务后完成，都能在无人调度时回收托管的 Gopeed
+    {
+        let wctx = ctx.clone();
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(20));
+            maybe_exit_idle_gopeed(&wctx, "watchdog");
+        });
+    }
     let inflight = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
@@ -581,11 +1190,13 @@ mod tests {
     }
 
     fn test_ctx(secret: &str) -> Context {
-        let dir = std::env::temp_dir().join("mfl_http_auth_test");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = unique_dir();
         let mut cfg = Config::default();
         cfg.client_secret = secret.into();
         cfg.api_token = "test-token-12345".into();
+        // 单测默认不拉起/结束真实 Gopeed，避免影响开发机上正在运行的实例
+        cfg.gopeed_auto_launch = false;
+        cfg.gopeed_auto_exit = false;
         Context {
             download_dir: dir.clone(),
             outbox: dir.join("outbox.txt"),
@@ -597,17 +1208,28 @@ mod tests {
             mirror_hosts: vec!["ghfast.top".into()],
             no_net: true,
             no_notify: true,
-            config: cfg,
-            intents: IntentStore::default(),
-            state: State::default(),
-            gopeed_api_ok: Arc::new(AtomicBool::new(false)),
+            config_file: dir.join("config.json"),
+            config: RwLock::new(cfg),
+            intents: Mutex::new(IntentStore::default()),
+            state: Mutex::new(State::default()),
+            gopeed_api_ok: AtomicBool::new(false),
+            dispatch_active: AtomicUsize::new(0),
         }
+    }
+
+    fn unique_dir() -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mfl_http_test_{}_{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 
     fn call(ctx: Context, raw_req: &str) -> String {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let ctx = Arc::new(Mutex::new(ctx));
+        let ctx = Arc::new(ctx);
         let h = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             handle_conn(s, ctx);
@@ -638,6 +1260,52 @@ mod tests {
         assert!(good.contains("Access-Control-Allow-Origin: chrome-extension://abc"));
         assert!(good.contains("\"ready\":true"));
         assert!(!good.contains("outbox"));
+
+        // 更新检查接口同样需要密钥；错误密钥直接 401，不会去打 GitHub
+        let upd_bad = call(test_ctx(&s),
+            "GET /update?force=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: wrong\r\n\r\n");
+        assert!(upd_bad.starts_with("HTTP/1.1 401"), "{}", upd_bad);
+        let upd_web = call(test_ctx(&s),
+            "GET /update HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n");
+        assert!(upd_web.starts_with("HTTP/1.1 403"), "{}", upd_web);
+    }
+
+    #[test]
+    fn http_status_reports_embedded_version_and_update_fields() {
+        let s = "s".repeat(32);
+        let r = call(test_ctx(&s), &format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
+        assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+        assert!(r.contains(&format!("\"version\":\"{}\"", crate::browser_ext::wanted_version())), "{}", r);
+        assert!(r.contains("\"latestVersion\":"), "{}", r);
+        assert!(r.contains("\"updateAvailable\":"), "{}", r);
+    }
+
+    #[test]
+    fn http_pair_only_for_extension_origin() {
+        let s = "s".repeat(32);
+        let ok = call(test_ctx(&s), &format!(
+            "POST /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdefg\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
+        assert!(ok.starts_with("HTTP/1.1 200"), "{}", ok);
+        assert!(ok.contains(&format!("\"secret\":\"{}\"", s)), "{}", ok);
+        assert!(ok.contains("Access-Control-Allow-Origin: chrome-extension://abcdefg"));
+        assert!(ok.contains("\"host\":\"http://127.0.0.1:19317\""), "{}", ok);
+
+        let no_origin = call(test_ctx(&s),
+            "POST /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        assert!(no_origin.starts_with("HTTP/1.1 403"), "{}", no_origin);
+        assert!(!no_origin.contains(&s));
+
+        let web = call(test_ctx(&s), &format!(
+            "POST /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{{}}"));
+        assert!(web.starts_with("HTTP/1.1 403"), "{}", web);
+        assert!(!web.contains(&s));
+
+        // 预检不要求密钥
+        let opt = call(test_ctx(&s), &format!(
+            "OPTIONS /pair HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abcdefg\r\nAccess-Control-Request-Method: POST\r\n\r\n"));
+        assert!(opt.starts_with("HTTP/1.1 204"), "{}", opt);
+        assert!(opt.contains("Access-Control-Allow-Headers: Content-Type, X-MFL-Client"));
     }
 
     #[test]
@@ -650,5 +1318,331 @@ mod tests {
         let r = call(test_ctx(&s), &req);
         assert!(r.starts_with("HTTP/1.1 400"), "{}", r);
         assert!(r.contains("not allowlisted"));
+    }
+
+    fn event_json(event: &str, task_id: &str, name: &str, dir: &std::path::Path) -> String {
+        serde_json::json!({
+            "event": event,
+            "time": crate::now_ms(),
+            "payload": { "task": {
+                "id": task_id,
+                "name": name,
+                "meta": {
+                    "req": {
+                        "rawUrl": "https://github.com/o/r/releases/download/v1/a.zip",
+                        "url": "https://ghfast.top/https://github.com/o/r/releases/download/v1/a.zip"
+                    },
+                    "opts": { "name": name, "path": dir.to_string_lossy() },
+                    "res": { "size": 3, "files": [{ "name": name }] }
+                }
+            }}
+        }).to_string()
+    }
+
+    fn put_intent(ctx: &Context, task_id: &str, name: &str) {
+        ctx.lock_intents().put(Intent {
+            task_id: task_id.into(),
+            name: name.into(),
+            url: "https://github.com/o/r/releases/download/v1/a.zip".into(),
+            expected: String::new(),
+            source: String::new(),
+            repo: String::new(),
+            tag: String::new(),
+            asset_id: 0,
+            size: 0,
+            ts: crate::now_ms(),
+        });
+    }
+
+    #[test]
+    fn download_error_keeps_intent_and_emits_result() {
+        let ctx = test_ctx(&"s".repeat(32));
+        put_intent(&ctx, "t-err", "a.zip");
+        let r = handle_event(&ctx, &event_json("DOWNLOAD_ERROR", "t-err", "a.zip", &ctx.download_dir));
+        assert_eq!(r, "written");
+        assert!(ctx.peek_intent("t-err").is_some(), "DOWNLOAD_ERROR 不应消费意图");
+        {
+            let res = ctx.lock_intents().results.clone();
+            assert_eq!(res[0].state, "fail");
+            assert_eq!(res[0].trust, "");
+        }
+        // Gopeed 重试同一 task.id 成功后应继续校验并消费意图
+        std::fs::write(ctx.download_dir.join("a.zip"), b"abc").unwrap();
+        let r2 = handle_event_inner(&ctx, &event_json("DOWNLOAD_DONE", "t-err", "a.zip", &ctx.download_dir), 0);
+        assert_eq!(r2, "done");
+        assert!(ctx.peek_intent("t-err").is_none());
+        let res = ctx.lock_intents().results.clone();
+        assert_eq!(res[0].state, "ok");
+        assert_eq!(res[0].trust, "none");
+        assert_eq!(res[0].actual, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let r3 = handle_event_inner(&ctx, &event_json("DOWNLOAD_DONE", "t-err", "a.zip", &ctx.download_dir), 0);
+        assert_eq!(r3, "duplicate");
+    }
+
+    #[test]
+    fn done_missing_file_reports_error_and_keeps_intent_for_retry() {
+        let ctx = test_ctx(&"s".repeat(32));
+        put_intent(&ctx, "t-miss", "m.zip");
+        let r = handle_event_inner(&ctx, &event_json("DOWNLOAD_DONE", "t-miss", "m.zip", &ctx.download_dir), 0);
+        assert_eq!(r, "done-no-file");
+        {
+            let res = ctx.lock_intents().results.clone();
+            assert_eq!(res[0].state, "fail");
+            assert_eq!(res[0].trust, "error");
+            assert_eq!(res[0].actual, "");
+        }
+        assert!(ctx.peek_intent("t-miss").is_some(), "校验失败必须保留意图");
+        std::fs::write(ctx.download_dir.join("m.zip"), b"abc").unwrap();
+        let r2 = handle_event_inner(&ctx, &event_json("DOWNLOAD_DONE", "t-miss", "m.zip", &ctx.download_dir), 0);
+        assert_eq!(r2, "done");
+        assert!(ctx.peek_intent("t-miss").is_none());
+        let res = ctx.lock_intents().results.clone();
+        assert_eq!(res[0].trust, "none");
+        assert_eq!(res[0].actual.len(), 64);
+    }
+
+    #[test]
+    fn done_finds_renamed_copy_in_download_dir() {
+        let ctx = test_ctx(&"s".repeat(32));
+        put_intent(&ctx, "t-ren", "app.zip");
+        std::fs::write(ctx.download_dir.join("app (1).zip"), b"abc").unwrap();
+        let r = handle_event_inner(&ctx, &event_json("DOWNLOAD_DONE", "t-ren", "app.zip", &ctx.download_dir), 0);
+        assert_eq!(r, "done");
+        assert!(ctx.peek_intent("t-ren").is_none());
+        let res = ctx.lock_intents().results.clone();
+        assert_eq!(res[0].actual.len(), 64);
+        assert_eq!(res[0].trust, "none");
+        assert!(is_renamed_variant("app (12).zip", "app", ".zip"));
+        assert!(is_renamed_variant("app_2.zip", "app", ".zip"));
+        assert!(!is_renamed_variant("app-other.zip", "app", ".zip"));
+    }
+
+    fn gopeed_tasks_server(body: &'static str) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = thread::spawn(move || {
+            if let Ok((mut conn, _)) = listener.accept() {
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(500)));
+                let mut buf = [0u8; 8192];
+                let _ = conn.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body);
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn idle_exit_only_terminates_managed_gopeed_when_all_tasks_terminal() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let src = PathBuf::from(root).join(r"System32\PING.EXE");
+        if !src.is_file() { return; }
+        // 用改名为 gopeed.exe 的 ping 进程模拟托管实例，避免影响开发机上真实的 Gopeed
+        let exe_dir = unique_dir();
+        let fake_exe = exe_dir.join("gopeed.exe");
+        std::fs::copy(&src, &fake_exe).unwrap();
+        let pid = crate::gopeed::launch_process(&fake_exe, Some("-n 60 127.0.0.1")).unwrap();
+        let ctx = test_ctx(&"s".repeat(32));
+        ctx.config.write().unwrap().gopeed_auto_exit = true;
+        {
+            let mut st = ctx.lock_state();
+            st.managed_pid = pid;
+            st.managed_since = crate::now_ms();
+            st.save(&ctx.state_file);
+        }
+
+        // 还有运行中的任务：不能结束进程
+        let (port, h) = gopeed_tasks_server(r#"{"code":0,"data":[{"status":"running"}]}"#);
+        ctx.config.write().unwrap().gopeed_api_url = format!("http://127.0.0.1:{}", port);
+        maybe_exit_idle_gopeed(&ctx, "test-busy");
+        h.join().unwrap();
+        assert!(crate::gopeed::is_process_alive(pid));
+        assert_eq!(ctx.lock_state().managed_pid, pid);
+
+        // 暂停中的任务也算未完成
+        let (port, h) = gopeed_tasks_server(r#"{"code":0,"data":[{"status":"pause"}]}"#);
+        ctx.config.write().unwrap().gopeed_api_url = format!("http://127.0.0.1:{}", port);
+        maybe_exit_idle_gopeed(&ctx, "test-pause");
+        h.join().unwrap();
+        assert!(crate::gopeed::is_process_alive(pid));
+
+        // 全部终态：结束托管进程并清除 PID
+        let (port, h) = gopeed_tasks_server(r#"{"code":0,"data":[{"status":"done"},{"status":"error"}]}"#);
+        ctx.config.write().unwrap().gopeed_api_url = format!("http://127.0.0.1:{}", port);
+        maybe_exit_idle_gopeed(&ctx, "test-done");
+        h.join().unwrap();
+        assert!(!crate::gopeed::is_process_alive(pid));
+        assert_eq!(ctx.lock_state().managed_pid, 0);
+
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn status_is_not_blocked_by_slow_gopeed_dispatch() {
+        let s = "s".repeat(32);
+        let fake = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = fake.local_addr().unwrap().port();
+        let slow = thread::spawn(move || {
+            if let Ok((mut conn, _)) = fake.accept() {
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(50)));
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                thread::sleep(Duration::from_millis(700));
+                let _ = conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let ctx = test_ctx(&s);
+        ctx.config.write().unwrap().gopeed_api_url = format!("http://127.0.0.1:{}", port);
+        let ctx = Arc::new(ctx);
+        let c2 = ctx.clone();
+        let disp = thread::spawn(move || {
+            let body = r#"{"finalUrl":"https://github.com/o/r/releases/download/v1/a.zip","name":"a.zip","expected":""}"#;
+            handle_dispatch(&c2, body, "")
+        });
+        thread::sleep(Duration::from_millis(150));
+        let t0 = std::time::Instant::now();
+        let status = handle_status(&ctx, "");
+        let dt = t0.elapsed();
+        assert!(dt < Duration::from_millis(200), "/status 被慢 dispatch 阻塞: {:?}", dt);
+        assert!(String::from_utf8_lossy(&status).contains("\"ready\":true"));
+        let d = disp.join().unwrap();
+        assert!(String::from_utf8_lossy(&d).starts_with("HTTP/1.1 502"));
+        slow.join().unwrap();
+    }
+
+    fn call_shared(ctx: &Arc<Context>, raw_req: &str) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let c2 = ctx.clone();
+        let h = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            handle_conn(s, c2);
+        });
+        let mut c = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.write_all(raw_req.as_bytes()).unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).unwrap();
+        h.join().unwrap();
+        out
+    }
+
+    fn json_body(resp: &str) -> serde_json::Value {
+        let body = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        serde_json::from_str(body).unwrap_or(serde_json::Value::Null)
+    }
+
+    #[test]
+    fn config_api_requires_secret_hides_token_and_hot_reloads() {
+        let s = "c".repeat(32);
+        let ctx = Arc::new(test_ctx(&s));
+        let dir = ctx.download_dir.clone();
+        let fake_exe = dir.join("gopeed.exe");
+        std::fs::write(&fake_exe, b"stub").unwrap();
+
+        let unauth = call_shared(&ctx, "GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401"), "{}", unauth);
+
+        let get = call_shared(&ctx, &format!(
+            "GET /config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
+        assert!(get.starts_with("HTTP/1.1 200"), "{}", get);
+        let v = json_body(&get);
+        assert_eq!(v["gopeedAutoLaunch"], false);
+        assert_eq!(v["gopeedAutoExit"], false);
+        assert_eq!(v["startupToast"], true);
+        assert_eq!(v["apiTokenConfigured"], true);
+        assert!(v["gopeedPath"].as_str().unwrap().is_empty());
+        // 只回是否已配置，绝不回传令牌明文或密文
+        assert!(!get.contains("test-token-12345"));
+        assert!(!get.contains("dpapi:"));
+
+        let body = serde_json::json!({
+            "gopeedPath": fake_exe.to_string_lossy(),
+            "gopeedAutoLaunch": true,
+            "gopeedAutoExit": true,
+            "startupToast": false,
+            "downloadDir": dir.to_string_lossy(),
+            "gopeedApiUrl": "http://127.0.0.1:9999",
+            "apiToken": "new-token-123456"
+        }).to_string();
+        let post = call_shared(&ctx, &format!(
+            "POST /config HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, body.len(), body));
+        assert!(post.starts_with("HTTP/1.1 200"), "{}", post);
+        let pv = json_body(&post);
+        assert_eq!(pv["saved"], true);
+        assert_eq!(pv["startupToast"], false);
+        assert_eq!(pv["gopeedAutoLaunch"], true);
+        assert_eq!(pv["gopeedResolved"].as_str().unwrap().to_lowercase(),
+            fake_exe.to_string_lossy().to_lowercase());
+        assert!(!post.contains("new-token-123456"));
+        assert!(!post.contains("dpapi:"));
+
+        // 内存配置热更新 + 同一份 config.json 落盘（与 exe 配置窗口/手工编辑共用）
+        let live = ctx.cfg();
+        assert!(live.gopeed_auto_launch);
+        assert!(live.gopeed_auto_exit);
+        assert!(!live.startup_toast);
+        assert!(live.api_token.starts_with("dpapi:"));
+        assert!(live.token_configured());
+        assert_eq!(live.resolved_api_token(), "new-token-123456");
+        let saved = Config::load(&ctx.config_file);
+        assert_eq!(saved.gopeed_path, fake_exe.to_string_lossy());
+        assert!(!saved.startup_toast);
+        assert_eq!(saved.resolved_api_token(), "new-token-123456");
+        assert_eq!(saved.client_secret, s);
+
+        // snake_case 别名也接受
+        let body2 = r#"{"gopeed_auto_exit":false}"#;
+        let post2 = call_shared(&ctx, &format!(
+            "POST /config HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, body2.len(), body2));
+        assert!(post2.starts_with("HTTP/1.1 200"), "{}", post2);
+        assert!(!ctx.cfg().gopeed_auto_exit);
+
+        // 不存在的路径整单拒绝，已保存配置不变
+        let bad = r#"{"gopeedPath":"Z:\\no-such-dir\\gopeed.exe","startupToast":true}"#;
+        let bad_resp = call_shared(&ctx, &format!(
+            "POST /config HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, bad.len(), bad));
+        assert!(bad_resp.starts_with("HTTP/1.1 400"), "{}", bad_resp);
+        assert!(bad_resp.contains("gopeed-path-not-found"));
+        assert!(!ctx.cfg().startup_toast, "非法补丁不应部分生效");
+        assert_eq!(Config::load(&ctx.config_file).gopeed_path, fake_exe.to_string_lossy());
+    }
+
+    #[test]
+    fn config_patch_validates_fields() {
+        let mut cfg = Config::default();
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            gopeed_api_url: Some("http://evil.example:9999".into()), ..Default::default()
+        }).is_err());
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            gopeed_api_url: Some("https://127.0.0.1:9999".into()), ..Default::default()
+        }).is_err());
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            download_dir: Some("Z:\\no-such-dir-mfl".into()), ..Default::default()
+        }).is_err());
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            api_token: Some("short".into()), ..Default::default()
+        }).is_err());
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            api_token: Some("has space 12345".into()), ..Default::default()
+        }).is_err());
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            api_token: Some("dpapi:AAAA".into()), ..Default::default()
+        }).is_err());
+
+        assert!(apply_config_patch(&mut cfg, &ConfigPatch {
+            gopeed_api_url: Some(" http://localhost:9999/ ".into()),
+            download_dir: Some("".into()),
+            startup_toast: Some(false),
+            ..Default::default()
+        }).is_ok());
+        assert_eq!(cfg.gopeed_api_url, "http://localhost:9999");
+        assert_eq!(cfg.download_dir, "");
+        assert!(!cfg.startup_toast);
+        assert!(cfg.api_token.is_empty(), "空令牌表示不修改");
     }
 }

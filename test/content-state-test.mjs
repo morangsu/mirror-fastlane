@@ -21,6 +21,7 @@ function harness() {
   let state = {
     active: true, markLinks: true, clickToast: false, codeload: false,
     directReady: false, best: { name: 'X', host: 'x.test' },
+    hashAuto: true,
     hash: { enabled: true, auto: true, hasToken: true },
   };
   let hangBadge = false;
@@ -192,6 +193,42 @@ function ok(name, cond, extra) {
     h.state = Object.assign({}, h.state, { directReady: true });
     const ev = await h.click(RELEASE, { ctrlKey: true });
     ok('Ctrl+点击不拦截', !ev.defaultPrevented && h.location.href !== RELEASE);
+  }
+
+  // 7b. 总开关/生效时段、自动校验、源码包镜像任一关闭都不接管
+  {
+    const h = harness();
+    await tick();
+    h.state = Object.assign({}, h.state, { directReady: true, active: false });
+    const ev = await h.click();
+    ok('扩展未生效时恢复原生下载', h.location.href === RELEASE && !h.sent.some(m => m.type === 'intent'));
+    ok('扩展未生效时也已阻止默认下载再恢复', ev.defaultPrevented);
+  }
+  {
+    const h = harness();
+    await tick();
+    h.state = Object.assign({}, h.state, { directReady: true, hashAuto: false });
+    await h.click();
+    ok('未开启自动校验时恢复原生下载', h.location.href === RELEASE && !h.sent.some(m => m.type === 'intent'));
+  }
+  {
+    const h = harness();
+    await tick();
+    h.state = Object.assign({}, h.state, { directReady: true, codeload: false });
+    const ARCHIVE = 'https://github.com/o/r/archive/refs/tags/v1.0.0.zip';
+    await h.click(ARCHIVE);
+    ok('源码包镜像关闭时 archive 链接恢复原生下载',
+      h.location.href === ARCHIVE && !h.sent.some(m => m.type === 'intent'));
+  }
+  {
+    const h = harness();
+    await tick();
+    h.state = Object.assign({}, h.state, { directReady: true, codeload: true });
+    const ARCHIVE = 'https://github.com/o/r/archive/refs/tags/v1.0.0.zip';
+    const ev = await h.click(ARCHIVE);
+    ok('源码包镜像开启且自动校验开启时接管 archive 链接',
+      ev.defaultPrevented && h.location.href !== ARCHIVE &&
+      h.sent.some(m => m.type === 'intent' && m.url === ARCHIVE));
   }
 
   // 8. 非 GitHub 链接不应触发任何查询或上报

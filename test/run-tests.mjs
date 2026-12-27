@@ -777,6 +777,27 @@ eq('探测失败时保留上次速度（源码守卫）', (() => {
   return /kbps: verdict\.ok \? Math\.round\(r\.result\.kbps\) : \(\(m\.stats && m\.stats\.kbps\) \|\| 0\)/.test(bg);
 })(), true);
 
+/* ------------------------------ 版本比较（检查更新用） ------------------------------ */
+group('检查更新：版本比较');
+ok('1.4.9 < 1.4.14（按数字段比较，不是字典序）', MFL.versionLt('1.4.9', '1.4.14'));
+ok('1.4.14 < 1.5.0', MFL.versionLt('1.4.14', '1.5.0'));
+ok('1.4.14 不小于自身', !MFL.versionLt('1.4.14', '1.4.14'));
+ok('1.5.0 不小于 1.4.14', !MFL.versionLt('1.5.0', '1.4.14'));
+ok('缺段补 0：1.4 < 1.4.1', MFL.versionLt('1.4', '1.4.1'));
+ok('缺段补 0：1.4.0 与 1.4 相等', !MFL.versionLt('1.4.0', '1.4'));
+ok('前导 v 也能比：v1.4.9 < 1.4.14', MFL.versionLt('v1.4.9', 'v1.4.14'));
+eq('versionParts 拆数字段', JSON.stringify(MFL.versionParts('1.4.14')), '[1,4,14]');
+eq('versionParts 非数字段按 0', JSON.stringify(MFL.versionParts('1.x.3')), '[1,0,3]');
+ok('后台接入了检查更新消息', (() => {
+  const bg = readFileSync(join(ROOT, 'background.js'), 'utf8');
+  return /'check-update':/.test(bg) && /function checkUpdate\(/.test(bg) && /\/update/.test(bg);
+})());
+ok('设置页包含更新卡片与按钮', (() => {
+  const html = readFileSync(join(ROOT, 'options/options.html'), 'utf8');
+  const js = readFileSync(join(ROOT, 'options/options.js'), 'utf8');
+  return html.includes('id="checkUpdate"') && html.includes('id="updateNotes"') && /loadUpdateInfo\(/.test(js);
+})());
+
 /* -------------------------------- 汇总 -------------------------------- */
 
 console.log('\n' + '─'.repeat(52));

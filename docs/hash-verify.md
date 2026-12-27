@@ -193,22 +193,52 @@ pwsh -NoProfile -File hooks\check-integrity.ps1 -Update
 
    默认部署到 `%LOCALAPPDATA%\MirrorFastlane\`。仓库移动或重新 clone 都不影响挂载。
 
-2. 从 Releases 下载预编译的 `mirror-fastlane-service-<版本>.exe`（约 530 KB），与仓库的 `tools\install-mirror-fastlane.ps1` 放在同一目录，然后运行：
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File tools\install-mirror-fastlane.ps1
-   ```
-   脚本会部署并注册登录自启，**无需安装 Rust**。它是 Windows GUI 子系统程序：**无控制台、无托盘、无 Node / PowerShell 运行时依赖**；同时生成随机 64 位 `client_secret`、把 Gopeed API 令牌转成 DPAPI 密文写入 `config.json`，并打印密钥。运行日志在部署目录的 `webhook-listener.log`。也可用 `-ExePath` 指定 exe 路径；自行改动源码时在 `tools/mirror-fastlane/` 下 `cargo build --release` 后重跑安装脚本。
-3. 把脚本输出的 `client_secret` 填到扩展设置页「本机服务密钥」并点「保存并测试」。Gopeed → 设置 → 高级 → 通信协议设为 TCP（`127.0.0.1:9999`），接口令牌与本机配置一致，重启生效；想换成随机令牌可运行 `tools\install-mirror-fastlane.ps1 -RotateGopeedToken`（自动轮换 Gopeed 令牌并 DPAPI 加密写入，之后重启 Gopeed）。
-4. Gopeed → 设置 → 高级 → 开发者 → **Webhook**：开启并添加 `http://127.0.0.1:19317`；同时**关闭「脚本执行」**（避免每次下载闪命令框，下载由本机服务直调 Gopeed API 创建）。
-5. 建议关闭 Gopeed 内置的 GitHub 镜像，并卸载 Gopeed 浏览器扩展（接管已由 mirror-fastlane 扩展同步完成，避免抢占下载）。
+2. 从 Releases 下载预编译的 `mirror-fastlane-service-<版本>.exe`（约 800 KB），**双击运行**即可安装（无需安装 Rust，也不用先运行脚本）。**放在哪个目录都行**：下载目录、临时目录、U 盘甚至只读介质都能直接跑：
+   - 数据目录默认用 `%LOCALAPPDATA%\MirrorFastlane`；只有 exe 旁边已有 `config.json` / `setup.json` 且该目录可写时才走便携模式（此时数据跟着 exe 走）。exe 所在的原始目录不可写或只是临时目录，都不会影响部署结果。
+   - 首次运行（或自举版本升级）会弹出一次管理员授权（UAC）。普通权限阶段先准备配置，然后管理员阶段把 exe 等文件部署到数据目录、注册“登录时触发、以最低权限运行”的计划任务、同步 Gopeed 配置、写入浏览器扩展安装策略，最后启动服务。之后提权步骤用的都是已部署的副本，原 exe 删掉也不影响。**服务本身由计划任务以普通（非管理员）权限运行**；
+   - 配置（`config.json`：随机 64 位 `client_secret`、随机 64 位 Gopeed API 令牌、探测 `gopeed_path`）在普通权限阶段完成，避免 UAC 输入其它管理员账号时 DPAPI 绑定到错误用户；
+   - **浏览器扩展**：管理员阶段检查 Edge 与 Firefox 里本扩展的安装状态与版本（目标版本编译时取自 `manifest.json`）。未安装或版本旧 → 写入官方安装策略（Edge `ExtensionInstallForcelist`，Firefox `ExtensionSettings`，均为 HKLM；已有的其他策略项会保留，Firefox 侧遇到管理员显式 `blocked` 不覆盖），下次重启浏览器即自动从商店 / AMO 安装或更新；已是最新则不动。Chrome 未上架 Chrome Web Store，无法策略安装，只做检测并在结果里提示；
+   - **Gopeed**：自动把 TCP API（`127.0.0.1:9999`，地址跟随配置）、随机接口令牌、Webhook（`http://127.0.0.1:<服务端口>`）与下载目录写入 Gopeed 2.0 的配置库（`gopeed.db`，bbolt 格式，先备份为 `gopeed.db.mfl.bak`，临时文件 + 原子替换 + 回读校验），并关闭会互相干扰的「脚本执行」与 Gopeed 内置 GitHub 镜像。只在本机未检测到 Gopeed 进程时离线写库；Gopeed 正在运行则不改，等服务后台约 20 秒内检测到它退出后补写；首次由服务拉起 Gopeed 时会在拉起前后各同步一次（Gopeed 首次启动生成的默认库也会被补写）。修改扩展设置页的下载目录等字段并保存后，同样会触发后台重新同步；
+   - 完成后弹窗汇总各浏览器扩展与 Gopeed 的配置结果。**以后再次双击 exe 不再提权，而是打开设置窗口**（见下文「修改配置」），此时若本机服务没在运行会先自动拉起，并在屏幕右上角显示一个约 4.5 秒的启动提示 toast（可关闭）；
+   - 若升级了 exe（改动了部署、自举版本或计划任务），双击新版会再提权一次完成覆盖与更新；
+   - 脚本化/静默部署仍可用 `tools\install-mirror-fastlane.ps1`（远程、批量场景；它同样写入 `setup.json` 自举标记，之后双击 exe 不会再提权）。
+   - 它是 Windows GUI 子系统程序：**无控制台、无托盘**；只有打开设置窗口时才调用系统自带的 Windows PowerShell 5.1 显示 WinForms 窗体（配置窗口，脚本临时写出、关闭即删，不联网）。运行日志在部署目录的 `webhook-listener.log`，超过 512 KB 自动循环轮转（保留 `.1` / `.2` 两份备份，占用有上限）。只放 exe 也能装：找不到 `builtin-mirrors.json` 时会写出编译进 exe 的内置镜像白名单。也可用脚本的 `-ExePath` 指定 exe 路径；自行改动源码时在 `tools/mirror-fastlane/` 下 `cargo build --release` 后双击或重跑安装脚本。想排查“为何又提权”：看日志里的 `SETUP ...` 行。
+3. **扩展密钥不用手工填**：扩展会通过只接受扩展来源（`chrome-extension://` / `moz-extension://`）的 `POST /pair` 自动向本机服务领取 `client_secret`；扩展设置页也留了「自动获取」按钮，exe 设置窗口有「复制服务密钥」按钮兜底。密钥不匹配时扩展会重新配对一次再重试；
+4. Gopeed 的 TCP API、接口令牌、Webhook、关闭脚本执行这些都已在第 2 步自动写好，**不需要再手动进 Gopeed 设置**。想换成随机令牌可运行 `tools\install-mirror-fastlane.ps1 -RotateGopeedToken`（自动轮换 Gopeed 令牌并 DPAPI 加密写入，同时同步到 Gopeed 配置库，之后重启 Gopeed 生效）。
+5. 仍建议关闭 Gopeed 自带的 GitHub 加速（新版已自动关闭）并卸载 Gopeed 浏览器扩展（接管已由 mirror-fastlane 扩展同步完成，避免抢占下载）。
+
+### Gopeed 按需拉起与自动退出
+
+默认开启（`config.json` 中 `gopeed_auto_launch` / `gopeed_auto_exit` 默认均为 `true`），**Gopeed 不必常驻后台，也不需要开机自启**：
+
+- **按需拉起**：点击下载时本机服务先探测 Gopeed API；不在线且系统中没有 Gopeed 进程时，按 `gopeed_path`（留空会自动从 `gopeed:` 协议注册表或常见安装目录发现）以 `gopeed.exe --hidden` 启动（只驻留托盘，不弹主窗口），最多等 8 秒就绪后继续创建任务；启动失败返回 502，扩展恢复浏览器原生下载。已有 Gopeed 进程（例如手动打开）时不会重复启动；若它在运行但 API 不可达（TCP API 未开或令牌不符），直接回退原生下载。
+- **空闲自动退出**：只结束**由本服务拉起**的 Gopeed，不会关闭用户手动打开的实例。每次下载事件处理完约 1.5 秒后，以及每 20 秒的兜底巡检，会查询 Gopeed 任务列表；只有列表为空或全部任务都是 `done` / `error`，且没有在途 `/dispatch` 时才结束进程并清除 `webhook-state.json` 中的托管 PID。存在 `running` / `waiting` / `ready` / `pause` 任务时保持运行。
+- **安全边界**：Gopeed 2.0 没有退出 API，关闭按钮只是隐藏到托盘，所以自动退出是在校验与结果回流完成后对受管进程调用 `TerminateProcess`（最多等 3 秒确认退出）。本机服务重启后不接管旧 PID，避免误伤其他进程。关闭按需拉起/自动退出：取消勾选扩展设置页「本机服务配置」里的对应开关，或双击 exe 在设置窗口里取消，或把 `config.json` 的 `gopeed_auto_launch` / `gopeed_auto_exit` 改为 `false`（GUI 保存立即生效；手改文件需重启计划任务）。
+
+### 修改配置（三处读写同一份 `config.json`）
+
+`%LOCALAPPDATA%\MirrorFastlane\config.json` 只有一份，下列三种方式改的都是它：
+
+| 方式 | 入口 | 说明 |
+|---|---|---|
+| exe 设置窗口 | **双击已配置的 `mirror-fastlane.exe`**（也可传 `--config-gui`） | 服务在运行就走 `GET/POST /config` 立即生效；服务不可达时提示并回退直接写文件，下次启动生效。字段：Gopeed 程序路径（带「浏览…」「自动探测」）、自动拉起、自动退出、启动提示 toast、下载目录、Gopeed API 地址、API 令牌（只写不读，留空表示不改） |
+| 扩展设置页 | 「本机服务配置」卡片 | 与 exe 窗口同一套字段，通过 `POST /config` 保存；Gopeed 路径旁有「自动探测」；需要先在「本机服务密钥」保存 `client_secret` |
+| 手工编辑 | 文本编辑器改 `config.json` | 必须重启计划任务才生效：结束 `mirror-fastlane.exe` 后 `Start-ScheduledTask -TaskName 'Mirror Fastlane'`；可用 `mirror-fastlane.exe --print-config` 检查 `gopeed_exe=` 是否解析到路径 |
+
+- 服务端接口：`GET /config` 读取当前配置与运行态（含 `gopeedResolved` 实际生效路径、`gopeedDetected` 自动探测结果、`apiTokenConfigured`）；`POST /config` 只接受白名单字段（`gopeedPath` / `gopeedAutoLaunch` / `gopeedAutoExit` / `startupToast` / `downloadDir` / `gopeedApiUrl` / `apiToken`，也接受 snake_case），与 `/status` 一样要求 `X-MFL-Client` 鉴权；非法字段整单拒绝（400：`gopeed-path-not-found`、`download-dir-not-found`、`invalid-gopeed-api-url`、`invalid-api-token`），保存后写回 `config.json` 并**热更新内存配置**，日志记 `CONFIG updated ...`（不记令牌）；同时标记 Gopeed 配置待同步，后台每 20 秒检查一次，在 Gopeed 未运行时把新的下载目录 / API 地址 / 令牌写回 Gopeed 配置库。
+- **令牌只写不读**：`GET /config` 只回 `apiTokenConfigured`，不回传明文或 `dpapi:` 密文；写入时明文会先转 DPAPI 再落盘（空串表示不修改）。
+- **更新检查接口**：`GET /update`（与 `/config` 一样要求 `X-MFL-Client`；`?force=1` 跳过 10 分钟缓存强制刷新）返回 `{ok, via, current, latest, hasUpdate, checkedAt, cached, releasesUrl, release:{tag, version, name, url, publishedAt, notes, serviceAsset}|null, error}`。服务启动约 3 秒后预查一次 GitHub 公开的 `releases/latest`（只读公开信息，不上传任何本机数据），查询失败返回 200 + `ok:false` + `error`，界面仍给出 Release 链接。`GET /status` 增加 `version`（编译时取自 `manifest.json` 的版本号）、`latestVersion` 与 `updateAvailable`（只读缓存，不触发网络请求），供扩展弹窗提示新版本。exe 设置窗口打开时通过 `/update` 读取缓存并显示「已是最新 / 发现新版本」；扩展设置页在服务不可用时回落为扩展直连 GitHub（优先 `api.github.com`，未授权则解析 `github.com/.../releases/latest` 跳转地址）。
+- **未找到 Gopeed**：先点「自动探测」（查 `config.json` 里的 `gopeed_path` → `gopeed:` 协议注册表 → 常见目录 → scoop 的 `%SCOOP%\apps\gopeed\current` 等）；探测不到就点「浏览…」或手动填 `gopeed.exe` 完整路径。scoop 升级后若原带版本号的路径失效，直接改成 `...\gopeed\current\gopeed.exe` 或重新自动探测。
+- **启动提示 toast**：双击已配置 exe 时在屏幕右上角显示约 4.5 秒（「服务已启动，正在后台运行」/「服务已在后台运行」/「服务未能启动…」），不抢焦点、点击即关；取消勾选 exe 设置窗口或扩展设置页里的「启动提示（toast）」（`startup_toast: false`）即关闭，之后双击不再弹。计划任务开机自启不弹该提示。
+- `gopeed_path` 留空表示自动探测；`gopeedDetected` 始终返回「忽略当前配置后自动探测到的路径」，方便一键回填。
 
 ### 直连调度：task.id 精确关联
 
 扩展在用户点击 GitHub 下载时同步阻止浏览器原生下载，取到官方期望哈希与资产锚点后，通过 `POST http://127.0.0.1:19317/dispatch` 交给本机服务；本机服务代理调用 Gopeed `/api/v1/resolve` 与 `/api/v1/tasks` 创建下载任务，拿到 `task.id` 后连同期望哈希写入意图表。**不再写 `task.json`，也不需要文件/文件夹授权**。
 
-- **成功（`DOWNLOAD_DONE`）**：Webhook 携带同一个 `task.id` → 精确命中意图 → 用 `sha2` 算 SHA-256、经 WinHTTP 回源 `api.github.com` 复核官方 digest，合成可信度结论写 `outbox.txt` 并发 WinRT Toast 通知，结果进入 `results.json` 供扩展 `GET /result?since=` 拉取；
-- **失败（`DOWNLOAD_ERROR`）**：同一 `task.id` 命中意图 → 写 `<完整路径>||fail|<毫秒时间戳>` 与结果队列，扩展显示「下载失败」并弹通知；
-- 本机服务不可用时，扩展自动恢复浏览器原生下载。
+- **成功（`DOWNLOAD_DONE`）**：Webhook 携带同一个 `task.id` → 精确命中意图（同名文件被 Gopeed 改名为 `foo (1).zip` 时也会按同目录新写入文件找回）→ 用 `sha2` 算 SHA-256、经 WinHTTP 回源 `api.github.com` 复核官方 digest，合成可信度结论写 `outbox.txt` 并发 WinRT Toast 通知，结果进入 `results.json` 供扩展 `GET /result?since=` 拉取；**校验没跑成（文件缺失/读取失败）也会回流一条「未能校验」结果，并保留意图供重试**；
+- **失败（`DOWNLOAD_ERROR`）**：同一 `task.id` 命中意图 → 写 `<完整路径>||fail|<毫秒时间戳>` 与「下载失败」结果，扩展显示并弹通知；**不消费意图**，Gopeed 重试复用同一 `task.id` 成功时仍可正常校验；
+- 本机服务不可用时，扩展自动恢复浏览器原生下载；点击拦截同时受总开关/生效时段、哈希校验与「下载时直连本机服务」、源码包镜像开关控制，任一关闭即回退原生下载。
 
 回源凭据沿用部署目录 `auth.txt`（明文或 `dpapi:` 密文，经 `CryptUnprotectData` 解密）与 `GITHUB_TOKEN` 环境变量；加 `--no-net` 可完全关闭联网。镜像真实失败次数记在 `webhook-state.json`，可用 `npm run check:gopeed` 查看。
 
@@ -216,10 +246,10 @@ pwsh -NoProfile -File hooks\check-integrity.ps1 -Update
 
 - **回环隔离**：扩展、本机服务、Gopeed 三者只在 `127.0.0.1` 通信；本机服务硬限制 Gopeed API 目标只能是回环地址，不能被诱导请求远端。
 - **令牌不出本机**：Gopeed API 令牌只存在 `config.json` 且以 `dpapi:<base64>` 加密（绑定当前 Windows 用户），由本机服务代发 `X-Api-Token`；扩展不申请 9999 权限、不接触令牌。
-- **扩展鉴权**：`/status`、`/result`、`/dispatch` 要求 `X-MFL-Client` 与 `client_secret` 精确匹配（常量时间比较）；CORS 只回显 `chrome-extension://` / `moz-extension://` 来源，公网网页一律 403。
+- **扩展鉴权**：`/status`、`/result`、`/dispatch`、`/config` 要求 `X-MFL-Client` 与 `client_secret` 精确匹配（常量时间比较）；CORS 只回显 `chrome-extension://` / `moz-extension://` 来源，公网网页一律 403。`/config` 的令牌只写不读，配置里只出现 `dpapi:` 密文。唯一的例外是 `POST /pair`：它不带 `X-MFL-Client`，仅凭请求的 `Origin` 是扩展来源（`chrome-extension://` / `moz-extension://`）才返回密钥和本机地址，无 Origin 或网页来源一律 403——它只解决“扩展首次自动领取密钥”，不暴露给网页。
 - **目标域白名单**：`/dispatch` 只接受 GitHub 官方域与 `builtin-mirrors.json` 中的镜像域名，拒绝被当作任意 URL 下载代理；`expected` 必须为空或 64 位 hex，`repo` 限定字符白名单。
-- **事件闭环**：Gopeed Webhook 无签名，但只有命中 `task.id` 意图表的事件才会触发校验或写 outbox；意图消费即删、24h 过期、同 ID 去重。
-- **资源上限**：请求头 ≤64 KB、body ≤1 MB、单连接 5 秒超时、最多 64 并发。
+- **事件闭环**：Gopeed Webhook 无签名，但只有命中 `task.id` 意图表的事件才会触发校验或写 outbox；校验成功才消费意图，下载失败/未能校验时保留供重试，24h 过期、同 ID 去重。
+- **并发与资源上限**：意图表与状态各自短锁，/dispatch 调 Gopeed、SHA-256 与回源复核都在锁外执行，慢下载不会阻塞 `/status` 或其他校验；请求头 ≤64 KB、body ≤1 MB、单连接 5 秒超时、最多 64 并发。
 
 **独立脚本回退**：`hooks/hash-hook.ps1`、`hooks/gopeed-hook.ps1` 与 Node 版 `tools/webhook-listener.mjs` 仍保留在仓库，供 aria2/Motrix 等下载器或手动校验使用；Gopeed 主链路已不再依赖它们。
 

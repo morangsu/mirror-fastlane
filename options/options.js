@@ -59,6 +59,16 @@ const TOAST_EN = {
   'raw 加速没有开启': 'Raw acceleration was not enabled',
   '已开启 raw 加速：按 raw 自身延迟选前 5 个镜像分片': 'Raw acceleration on: top 5 mirrors by raw latency',
   '已重建 0 条规则': 'Rebuilt 0 rules',
+  '本机服务配置已保存并立即生效': 'Local service config saved and applied',
+  '本机服务密钥不匹配': 'Local service secret does not match',
+  '无法连接本机服务': 'Cannot reach the local service',
+  '已刷新本机服务配置': 'Local service config refreshed',
+  '已探测到 Gopeed 路径，点「保存本机服务配置」生效': 'Gopeed path detected — click Save to apply',
+  '已自动获取本机服务密钥': 'Local service secret fetched automatically',
+  '未获取到密钥：请先双击 release exe 完成安装，或检查本机服务': 'Could not fetch secret: run the release exe once or check the local service',
+  '未自动发现 gopeed.exe：请手动填写完整路径，或点 exe 配置窗口的「浏览…」': 'gopeed.exe not auto-detected: enter its full path, or use Browse in the exe settings window',
+  '已是最新版本': 'Already up to date',
+  '检查更新失败': 'Update check failed',
 };
 
 function toast(msg) {
@@ -408,7 +418,7 @@ async function requestOrigin(base) {
   return ok;
 }
 
-/** 哈希功能要用 api.github.com；没这一步权限，任务文件里的 expected 永远是 null */
+/** 哈希功能要用 api.github.com；没这一步权限，发给本机服务的 expected 永远是空 */
 async function ensureApiPermission() {
   const origins = ['https://api.github.com/*'];
   let result = false;
@@ -498,7 +508,254 @@ $('saveClientSecret').addEventListener('click', async () => {
   if (r && r.ok === false) return toast('密钥长度至少 16 位');
   await refresh();
   await updateHashStatus();
+  loadServiceConfig();
   toast(r && r.ready ? '密钥已保存，本机服务已就绪' : '密钥已保存，但本机服务未就绪（检查安装与 Gopeed 配置）');
+});
+
+$('autoSecret').addEventListener('click', async () => {
+  const r = await send('pair-service');
+  if (!r || !r.paired) {
+    toast('未获取到密钥：请先双击 release exe 完成安装，或检查本机服务');
+    return;
+  }
+  await refresh();
+  await updateHashStatus();
+  loadServiceConfig();
+  toast(r.ready ? '已自动获取本机服务密钥' : '已自动获取密钥，但本机服务尚未就绪（检查 Gopeed 配置）');
+});
+
+/* --------------------- 本机服务配置（/config，与 exe 共用 config.json） --------------------- */
+const SVC_ERR = {
+  'gopeed-path-not-found': 'Gopeed 路径不存在，请检查文件是否存在',
+  'download-dir-not-found': '下载目录不存在',
+  'invalid-gopeed-api-url': 'Gopeed API 地址应为 http://127.0.0.1:端口',
+  'invalid-api-token': 'Gopeed API 令牌格式不正确（8-512 位、不能含空格）',
+  'invalid client secret': '本机服务密钥不匹配',
+};
+
+async function svcRequest(method, path, body) {
+  let base = 'http://127.0.0.1:19317';
+  let secret = '';
+  try {
+    const o = await ext.storage.local.get(['directHost', 'clientSecret']);
+    if (o.directHost) base = o.directHost;
+    secret = String(o.clientSecret || '');
+  } catch {}
+  const headers = { 'X-MFL-Client': secret };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const r = await fetch(base + path, {
+      method, headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
+    });
+    clearTimeout(timer);
+    let data = null;
+    try { data = await r.json(); } catch {}
+    return { status: r.status, ok: r.ok, data };
+  } catch (e) {
+    clearTimeout(timer);
+    return { status: 0, ok: false, error: 'unreachable' };
+  }
+}
+
+function fillServiceForm(v) {
+  if (!v) return;
+  $('svcGopeedPath').value = v.gopeedPath || '';
+  $('svcAutoLaunch').checked = !!v.gopeedAutoLaunch;
+  $('svcAutoExit').checked = !!v.gopeedAutoExit;
+  $('svcStartupToast').checked = !!v.startupToast;
+  $('svcDownloadDir').value = v.downloadDir || '';
+  $('svcGopeedApiUrl').value = v.gopeedApiUrl || '';
+  $('svcTokenHint').textContent = v.apiTokenConfigured
+    ? '已自动配置（只写不读；留空表示不修改）'
+    : '未配置：保存/重启服务时会自动生成并写入 Gopeed';
+}
+
+async function loadServiceConfig(showToast) {
+  const r = await svcRequest('GET', '/config');
+  if (r.ok && r.data) {
+    fillServiceForm(r.data);
+    const g = r.data.gopeedResolved ? ('已找到 Gopeed：' + r.data.gopeedResolved) : '未找到 gopeed.exe（请在下方填写路径或点「自动探测」后保存）';
+    $('svcStatus').textContent = '已连接 · ' + (r.data.ready ? '服务就绪' : '服务未就绪（缺少令牌或密钥）') + ' · ' + g;
+    if (showToast) toast('已刷新本机服务配置');
+    return;
+  }
+  if (r.status === 401) {
+    $('svcStatus').textContent = '本机服务密钥不匹配：点上方「自动获取」，或双击 exe 打开设置窗口复制最新密钥';
+  } else {
+    $('svcStatus').textContent = '无法连接本机服务（127.0.0.1:19317）：双击 mirror-fastlane.exe 或检查计划任务后重试';
+  }
+  if (showToast) toast(r.status === 401 ? '本机服务密钥不匹配' : '无法连接本机服务');
+}
+
+$('svcReload').addEventListener('click', () => loadServiceConfig(true));
+
+$('svcProbe').addEventListener('click', async () => {
+  const r = await svcRequest('GET', '/config');
+  if (!r.ok || !r.data) {
+    toast(r.status === 401 ? '本机服务密钥不匹配' : '无法连接本机服务');
+    return;
+  }
+  fillServiceForm(r.data);
+  if (r.data.gopeedDetected) {
+    $('svcGopeedPath').value = r.data.gopeedDetected;
+    toast('已探测到 Gopeed 路径，点「保存本机服务配置」生效');
+  } else {
+    toast('未自动发现 gopeed.exe：请手动填写完整路径，或点 exe 配置窗口的「浏览…」');
+  }
+});
+
+$('svcSave').addEventListener('click', async () => {
+  const payload = {
+    gopeedPath: $('svcGopeedPath').value.trim(),
+    gopeedAutoLaunch: !!$('svcAutoLaunch').checked,
+    gopeedAutoExit: !!$('svcAutoExit').checked,
+    startupToast: !!$('svcStartupToast').checked,
+    downloadDir: $('svcDownloadDir').value.trim(),
+    gopeedApiUrl: $('svcGopeedApiUrl').value.trim(),
+  };
+  const tok = $('svcApiToken').value.trim();
+  if (tok) payload.apiToken = tok;
+  const r = await svcRequest('POST', '/config', payload);
+  if (r.ok && r.data) {
+    $('svcApiToken').value = '';
+    fillServiceForm(r.data);
+    const g = r.data.gopeedResolved ? ('已找到 Gopeed：' + r.data.gopeedResolved) : '未找到 gopeed.exe（请检查路径后再保存）';
+    $('svcStatus').textContent = '已连接 · ' + (r.data.ready ? '服务就绪' : '服务未就绪（缺少令牌或密钥）') + ' · ' + g;
+    toast('本机服务配置已保存并立即生效');
+    return;
+  }
+  if (r.status === 400) {
+    const code = r.data && r.data.error;
+    toast('保存失败：' + (SVC_ERR[code] || code || '参数错误'));
+  } else if (r.status === 401) {
+    toast('本机服务密钥不匹配，请检查上方密钥');
+  } else {
+    toast('无法连接本机服务，请确认服务已运行');
+  }
+});
+
+/* ------------------------------ 版本与更新 ------------------------------ */
+let updateBusy = false;
+let updateLast = null;
+
+function fmtUpdateTime(ts) {
+  if (!ts) return '—';
+  try { return new Date(ts).toLocaleString(); } catch { return '—'; }
+}
+
+function renderUpdateInfo(r, errText) {
+  const statusEl = $('updateStatus');
+  if (!statusEl) return;
+  const body = $('updateBody');
+  const tag = $('updateTag');
+  const meta = $('updateMeta');
+  const notesRow = $('updateNotesRow');
+  const notesEl = $('updateNotes');
+  const hintEl = $('updateHint');
+  const dlBtn = $('downloadService');
+  let extVer = '';
+  try { extVer = ext.runtime.getManifest().version; } catch { extVer = ''; }
+
+  if (!r) {
+    statusEl.textContent = errText || '尚未检查更新';
+    body.style.display = 'none';
+    updateLast = null;
+    return;
+  }
+  body.style.display = '';
+  updateLast = r;
+  const svcVer = r.serviceVersion || (r.via === 'service' ? r.current : '') || '';
+  const bits = ['扩展 v' + (r.extVersion || extVer || '—')];
+  if (svcVer) bits.push('本机服务 v' + svcVer);
+  if (r.via === 'service') bits.push('经本机服务查询');
+  else if (r.via === 'github') bits.push('GitHub API 直连');
+  else if (r.via === 'github-page') bits.push('GitHub 发布页直连');
+  statusEl.textContent = bits.join(' · ');
+
+  const latest = r.latest || '';
+  const has = !!(r.ok && (r.hasUpdate || r.extHasUpdate));
+  if (r.ok) {
+    tag.textContent = has ? ('发现新版本 v' + latest) : ('已是最新 v' + (latest || svcVer || '—'));
+    tag.className = 'tag ' + (has ? 'warn' : 'ok');
+    meta.textContent = '扩展 v' + (r.extVersion || extVer || '—') +
+      (svcVer ? '，本机服务 v' + svcVer : '') +
+      '，GitHub 最新 v' + latest +
+      ' · 检查于 ' + fmtUpdateTime(r.checkedAt) + (r.cached ? '（缓存）' : '') +
+      (r.error ? ' · ' + r.error : '');
+    const rel = r.release || null;
+    const notes = rel && rel.notes ? String(rel.notes).trim() : '';
+    if (notes) {
+      notesRow.style.display = '';
+      notesEl.textContent = (rel.name ? rel.name + '\n\n' : '') + notes;
+    } else {
+      notesRow.style.display = 'none';
+    }
+    const asset = rel && rel.serviceAsset && rel.serviceAsset.url;
+    dlBtn.style.display = asset ? '' : 'none';
+    if (hintEl) {
+      hintEl.textContent = r.via === 'github-page'
+        ? '本机服务不可用且未授权 api.github.com：只从 GitHub 发布页确认了版本号，不显示更新说明；点「打开发布页」查看。'
+        : '只读取 GitHub 公开的 Release 信息，不上传任何本机数据；本机服务可用时经它查询并缓存 10 分钟，否则由扩展直连 GitHub。';
+    }
+  } else {
+    tag.textContent = '检查失败';
+    tag.className = 'tag err';
+    meta.textContent = '当前扩展 v' + (r.extVersion || extVer || '—') +
+      (svcVer ? '，本机服务 v' + svcVer : '') + ' · ' + (r.error || '未知错误');
+    notesRow.style.display = 'none';
+    dlBtn.style.display = 'none';
+  }
+}
+
+async function loadUpdateInfo(force, silent) {
+  if (updateBusy) return;
+  updateBusy = true;
+  const btn = $('checkUpdate');
+  const oldText = btn.textContent;
+  btn.disabled = true;
+  if (force) {
+    btn.textContent = '检查中…';
+    $('updateStatus').textContent = '正在检查 GitHub Releases…';
+  }
+  let r = null;
+  try {
+    r = await send('check-update', { force: !!force });
+  } catch (e) {
+    r = {
+      ok: false,
+      via: 'none',
+      extVersion: (() => { try { return ext.runtime.getManifest().version; } catch { return ''; } })(),
+      error: String(e && e.message ? e.message : e),
+    };
+  }
+  updateBusy = false;
+  btn.disabled = false;
+  btn.textContent = oldText;
+  renderUpdateInfo(r);
+  if (force && !silent) {
+    toast(r && r.ok
+      ? ((r.hasUpdate || r.extHasUpdate) ? ('发现新版本 v' + (r.latest || '')) : '已是最新版本')
+      : '检查更新失败');
+  }
+}
+
+$('checkUpdate').addEventListener('click', () => loadUpdateInfo(true, false));
+
+$('openRelease').addEventListener('click', () => {
+  const r = updateLast || {};
+  const url = (r.release && r.release.url) || r.releasesUrl || 'https://github.com/morangsu/mirror-fastlane/releases';
+  ext.tabs.create({ url });
+});
+
+$('downloadService').addEventListener('click', () => {
+  const r = updateLast || {};
+  const a = r.release && r.release.serviceAsset;
+  if (a && a.url) ext.tabs.create({ url: a.url });
+  else if (r.release && r.release.url) ext.tabs.create({ url: r.release.url });
 });
 
 $('enableAutoHash').addEventListener('click', async () => {
@@ -979,20 +1236,14 @@ if (typeof DBG !== 'undefined' && DBG.enabled) {
     }
   });
   $('dbgTestTask').addEventListener('click', async () => {
-    dbg('ui', '点击 → 测试写任务文件（跳过点击链路）');
-    const r = await send('hash-task', {
-      // 仅用于生成自检任务文件，不要求该 release 真实存在；与当前版本保持一致即可
-      // 版本号从 manifest 读，别再手写：以前每次发版都要回来改这一行
-      url: (() => {
-        const v = ext.runtime.getManifest().version;
-        return 'https://github.com/morangsu/mirror-fastlane/releases/download/v' + v +
-          '/mirror-fastlane-edge-' + v + '.zip';
-      })(),
-      name: 'mfl-debug-selftest.zip',
-      source: 'debug 自检',
-      sourceKind: 'manual',
-    });
-    toast(r && r.ok ? '已写出任务文件，看日志里的落盘路径' : '写入失败：' + ((r && (r.reason || r.error)) || '未知'));
+    dbg('ui', '点击 → 测试本机服务直连');
+    const st = await send('direct-status');
+    const poll = await send('poll-outbox');
+    const why = st && st.ready
+      ? '本机服务已就绪（结果拉取：' + (poll && poll.ok ? '成功' : ((poll && poll.reason) || '失败')) + '）'
+      : '本机服务未就绪：' + (st && st.authError ? '密钥不匹配' : st && st.needsSecret ? '未配置密钥' : '无法连接');
+    dbg('ui', '本机服务直连测试结果', { status: st, poll });
+    toast(why);
     renderDebug();
   });
   $('dbgExport').addEventListener('click', async () => {
@@ -1018,4 +1269,6 @@ refresh().then(async () => {
   // 每次打开设置页都按浏览器的真实权限校正一次：
   // 修掉历史版本留下的「存储里说已授权、其实浏览器没给权限」——那种行会显示「未测速」但测不了
   try { await send('refresh-permissions'); } catch (e) { dbg('ui', '权限校正失败', String(e && e.message ? e.message : e)); }
+  loadServiceConfig();   // 异步读取本机服务 /config，不阻塞页面
+  loadUpdateInfo(false, true);   // 读取缓存的更新报告；超过 6 小时或从未检查过才联网
 });

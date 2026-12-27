@@ -32,6 +32,7 @@ const K = {
   rawUnknown: 'rawUnknown',     // 观测不到结果的次数（多半是镜像域名没授权）
   dlFailures: 'dlFailures',     // 真实下载失败计数（按 host）
   removedBuiltin: 'removedBuiltin', // 用户手动删掉的内置镜像（host → ts），升级补齐时跳过
+  updateInfo: 'updateInfo',     // 最近一次检查更新的报告（含 Release 说明，缓存 6 小时）
 };
 
 const PROBE_TIMEOUT_MS = 12000;
@@ -54,6 +55,15 @@ const RAW_SAMPLE_WINDOW_MS = 30 * 60 * 1000;
 const RAW_PENDING_TTL_MS = 20000;           // 发起后 20s 还没结果 → 记为「无法观测」，不算进分母
 const RAW_PENDING_MAX = 40;
 const DL_FAILURE_COOLDOWN_MS = 10 * 60 * 1000;
+
+/* -------------------------------- 检查更新 -------------------------------- */
+// 只读取 GitHub 公开的 Release 信息：优先经本机服务（带缓存、有完整发布说明与 exe 下载链接），
+// 没有本机服务时扩展自己直连 GitHub。api.github.com 权限已授权就用 API（有说明正文），
+// 没授权则退回 github.com/releases/latest 的跳转地址拿版本号（github.com 是既有 host 权限，不需要新授权）。
+const UPDATE_API_URL = 'https://api.github.com/repos/morangsu/mirror-fastlane/releases/latest';
+const UPDATE_PAGE_URL = 'https://github.com/morangsu/mirror-fastlane/releases';
+const UPDATE_CACHE_MS = 6 * 3600 * 1000;
+const UPDATE_MAX_NOTES = 6000;
 
 /* ---------------------------------- 存储 ---------------------------------- */
 
@@ -651,16 +661,70 @@ async function directHeaders() {
   };
 }
 
+// 自动配对：向本机服务 POST /pair 领取 client_secret（服务只接受扩展 Origin），
+// 这样 exe 装好后扩展会自动连上，用户不必手动复制粘贴密钥。
+let pairBusy = null;
+let pairAttemptAt = 0;
+async function pairWithService(force) {
+  const now = Date.now();
+  if (!force && now - pairAttemptAt < 60000) return false;
+  if (pairBusy) return pairBusy;
+  pairAttemptAt = now;
+  pairBusy = (async () => {
+    try {
+      const base = await directHost();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 2500);
+      let r;
+      try {
+        r = await fetch(base + '/pair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+          signal: ctrl.signal,
+          cache: 'no-store',
+          credentials: 'omit',
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!r.ok) return false;
+      const j = await r.json();
+      const secret = String((j && j.secret) || '').trim();
+      if (!j || !j.ok || secret.length < 16) return false;
+      await ext.storage.local.set({ clientSecret: secret });
+      directStatusCache = { at: 0, status: null };
+      return true;
+    } catch {
+      return false;
+    } finally {
+      pairBusy = null;
+    }
+  })();
+  return pairBusy;
+}
+
+async function fetchStatusOnce() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2000);
+  try {
+    return await fetch((await directHost()) + '/status', {
+      signal: ctrl.signal, cache: 'no-store', credentials: 'omit', headers: await directHeaders(),
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function getDirectStatus(force) {
   const now = Date.now();
   if (!force && now - directStatusCache.at < 10000 && directStatusCache.status) return directStatusCache.status;
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 2000);
-    const r = await fetch((await directHost()) + '/status', {
-      signal: ctrl.signal, cache: 'no-store', credentials: 'omit', headers: await directHeaders(),
-    });
-    clearTimeout(timer);
+    if (!(await clientSecret())) await pairWithService(false);
+    let r = await fetchStatusOnce();
+    if (r.status === 401 && await pairWithService(false)) {
+      r = await fetchStatusOnce();
+    }
     if (r.status === 401) {
       const authErr = { ready: false, needsSecret: true, authError: true };
       directStatusCache = { at: now, status: authErr };
@@ -674,6 +738,193 @@ async function getDirectStatus(force) {
     directStatusCache = { at: now, status: null };
     return null;
   }
+}
+
+function normalizeReleaseVersion(tag) {
+  const t = String(tag == null ? '' : tag).trim().replace(/^[vV]/, '');
+  return /^\d+(\.\d+)*$/.test(t) ? t : '';
+}
+
+function clampUpdateNotes(text) {
+  const s = String(text == null ? '' : text).trim();
+  return s.length > UPDATE_MAX_NOTES ? s.slice(0, UPDATE_MAX_NOTES) + '…' : s;
+}
+
+function makeUpdateReport(opts) {
+  const o = opts || {};
+  const current = String(o.current || '');
+  const release = o.release || null;
+  const latest = release && release.version ? release.version : null;
+  return {
+    ok: !!o.ok,
+    via: o.via || 'none',
+    current,
+    latest,
+    hasUpdate: !!(latest && current && MFL.versionLt(current, latest)),
+    checkedAt: o.checkedAt || Date.now(),
+    cached: false,
+    releasesUrl: UPDATE_PAGE_URL,
+    release,
+    error: o.error || null,
+  };
+}
+
+function parseGithubReleaseJson(v) {
+  if (!v || typeof v !== 'object') return null;
+  const tag = String(v.tag_name || '').trim();
+  const version = normalizeReleaseVersion(tag);
+  if (!version) return null;
+  let serviceAsset = null;
+  const assets = Array.isArray(v.assets) ? v.assets : [];
+  for (const a of assets) {
+    const n = String((a && a.name) || '');
+    const u = String((a && a.browser_download_url) || '');
+    if (/^mirror-fastlane-service-.*\.exe$/i.test(n) && u) {
+      serviceAsset = { name: n, url: u, size: Number(a.size) || 0 };
+      break;
+    }
+  }
+  return {
+    tag,
+    version,
+    name: String(v.name || tag),
+    url: String(v.html_url || (UPDATE_PAGE_URL + '/tag/' + encodeURIComponent(tag))),
+    publishedAt: String(v.published_at || ''),
+    notes: clampUpdateNotes(v.body),
+    serviceAsset,
+  };
+}
+
+// 直连 GitHub：已授权 api.github.com 就查 API（带发布说明），否则走 releases/latest 跳转页取 tag
+async function githubUpdateDirect() {
+  const version = ext.runtime.getManifest().version;
+  const now = Date.now();
+  try {
+    let permitted = false;
+    try { permitted = await ext.permissions.contains({ origins: ['https://api.github.com/*'] }); } catch { }
+    let apiBlocked = false;
+    if (permitted) {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 8000);
+      let r;
+      try {
+        r = await fetch(UPDATE_API_URL, {
+          headers: { Accept: 'application/vnd.github+json' },
+          signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
+        });
+      } finally { clearTimeout(timer); }
+      if (r.ok) {
+        let j = null;
+        try { j = await r.json(); } catch { j = null; }
+        const rel = parseGithubReleaseJson(j);
+        if (rel) return makeUpdateReport({ ok: true, current: version, release: rel, via: 'github', checkedAt: now });
+        return makeUpdateReport({ ok: false, current: version, via: 'github', error: 'GitHub 返回的发布信息无法解析', checkedAt: now });
+      }
+      if (r.status !== 403 && r.status !== 429) {
+        return makeUpdateReport({ ok: false, current: version, via: 'github', error: 'GitHub API 返回 HTTP ' + r.status, checkedAt: now });
+      }
+      apiBlocked = true;
+    }
+    // 页面跳转方式：不需要 api.github.com 权限；拿不到发布说明与附件列表，但能精确判断版本
+    const ctrl2 = new AbortController();
+    const timer2 = setTimeout(() => ctrl2.abort(), 8000);
+    let r2;
+    try {
+      r2 = await fetch(UPDATE_PAGE_URL + '/latest', {
+        redirect: 'follow', signal: ctrl2.signal, cache: 'no-store', credentials: 'omit',
+      });
+    } finally { clearTimeout(timer2); }
+    const finalUrl = String(r2.url || '');
+    try { if (r2.body && typeof r2.body.cancel === 'function') await r2.body.cancel(); } catch { }
+    const m = finalUrl.match(/\/releases\/tag\/([^/?#]+)/);
+    let tag = '';
+    try { tag = m ? decodeURIComponent(m[1]) : ''; } catch { tag = m ? m[1] : ''; }
+    const version2 = normalizeReleaseVersion(tag);
+    if (version2) {
+      const rel = {
+        tag, version: version2, name: '', url: finalUrl, publishedAt: '',
+        notes: '', serviceAsset: null,
+      };
+      const rep = makeUpdateReport({ ok: true, current: version, release: rel, via: 'github-page', checkedAt: now });
+      if (apiBlocked) rep.error = 'GitHub API 匿名限额已用尽，已按发布页版本号判断';
+      return rep;
+    }
+    return makeUpdateReport({
+      ok: false, current: version, via: 'github-page', checkedAt: now,
+      error: apiBlocked ? 'GitHub API 匿名限额已用尽，且无法从发布页解析最新版本' : '无法从 GitHub Releases 页面解析最新版本',
+    });
+  } catch (e) {
+    return makeUpdateReport({
+      ok: false, current: version, via: 'github', checkedAt: now,
+      error: '网络不可用：' + String(e && e.message ? e.message : e),
+    });
+  }
+}
+
+async function serviceUpdate(force) {
+  try {
+    if (!(await clientSecret())) await pairWithService(false);
+    const url = (await directHost()) + '/update' + (force ? '?force=1' : '');
+    const doFetch = async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      try {
+        return await fetch(url, {
+          headers: await directHeaders(),
+          signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
+        });
+      } finally { clearTimeout(timer); }
+    };
+    let r = await doFetch();
+    if (r.status === 401 && await pairWithService(true)) r = await doFetch();
+    if (!r.ok) return null;
+    let j = null;
+    try { j = await r.json(); } catch { j = null; }
+    if (!j || typeof j !== 'object') return null;
+    return Object.assign({}, j, {
+      via: 'service',
+      checkedAt: j.checkedAt || Date.now(),
+      releasesUrl: j.releasesUrl || UPDATE_PAGE_URL,
+    });
+  } catch { return null; }
+}
+
+// 检查更新：force=false 时 6 小时内复用上次结果；返回同时包含扩展与本机服务的版本判断
+async function checkUpdate(force) {
+  const now = Date.now();
+  if (!force) {
+    try {
+      const o = await ext.storage.local.get(K.updateInfo);
+      const prev = o && o[K.updateInfo];
+      // 成功的报告缓存 6 小时；失败的报告只缓存 5 分钟，网络恢复后能较快自愈
+      const ttl = prev && prev.ok ? UPDATE_CACHE_MS : 5 * 60 * 1000;
+      if (prev && prev.checkedAt && now - prev.checkedAt >= 0 && now - prev.checkedAt < ttl) {
+        return Object.assign({}, prev, { cached: true });
+      }
+    } catch { }
+  }
+  let rep = await serviceUpdate(force);
+  if (!rep || !rep.ok) {
+    const svc = rep;
+    const g = await githubUpdateDirect();
+    if (g && g.ok) {
+      if (svc && svc.current) g.serviceVersion = svc.current;
+      rep = g;
+    } else if (!rep) {
+      rep = g;
+    }
+  }
+  const extVersion = ext.runtime.getManifest().version;
+  if (!rep) {
+    rep = makeUpdateReport({ ok: false, current: extVersion, via: 'none', error: '无法获取更新信息', checkedAt: now });
+  }
+  rep.cached = false;
+  rep.checkedAt = rep.checkedAt || now;
+  rep.extVersion = extVersion;
+  rep.extHasUpdate = !!(rep.latest && MFL.versionLt(extVersion, rep.latest));
+  if (!rep.serviceVersion) rep.serviceVersion = rep.via === 'service' ? (rep.current || '') : '';
+  try { await ext.storage.local.set({ [K.updateInfo]: rep }); } catch { }
+  return rep;
 }
 
 async function getHashStatus() {
@@ -702,6 +953,9 @@ function classifyNativeResult(r) {
   const trust = String(r.trust || '').toLowerCase();
   const actual = String(r.actual || '');
   const name = r.name || '';
+  if (trust === 'error') {
+    return { label: '未能校验', tone: 'warn', title: '未能完成校验', body: name + '\n下载已完成，但未找到或无法读取文件；可重试或手动比对' };
+  }
   if (state === 'fail' && !actual) {
     return { label: '下载失败', tone: 'fail', title: '下载失败', body: name + '\n本次下载未完成，未做哈希校验' };
   }
@@ -725,7 +979,8 @@ async function pollResults(force) {
   pollBusy = true;
   try {
     const st = await getDirectStatus(force);
-    if (!st || st.ready !== true) { await syncAlarmResult(false); return { ok: false, reason: 'not-ready' }; }
+    // 服务短暂不可用（重启/超时）不清除轮询闹钟：保住闹钟，服务恢复后下一分钟自动继续
+    if (!st || st.ready !== true) return { ok: false, reason: 'not-ready' };
     const o = await ext.storage.local.get(K.resultSince);
     const since = Number(o[K.resultSince]) || 0;
     const r = await fetch((await directHost()) + '/result?since=' + since, {
@@ -735,10 +990,8 @@ async function pollResults(force) {
     const list = await r.json();
     if (!Array.isArray(list) || !list.length) {
       if (!o[K.resultSince]) await ext.storage.local.set({ [K.outboxReady]: true, [K.resultSince]: Date.now() });
-      await syncAlarmResult(true);
       return { ok: true, entries: 0, fresh: 0 };
     }
-    await syncAlarmResult(true);
     const fresh = list.filter(x => Number(x.ts) > since);
     const patch = {
       [K.outboxReady]: true,
@@ -793,6 +1046,13 @@ async function syncAlarmResult(want) {
   if (!cur || cur.periodInMinutes !== 1) await ext.alarms.create(ALARM_RESULT, { periodInMinutes: 1 });
 }
 
+/** 是否需要周期性拉取本机校验结果：由本地配置决定，不依赖此刻服务是否在线 */
+async function resultPollingWanted(settings) {
+  const s = settings || await getSettings();
+  if (!(s.hash && s.hash.enabled && s.hash.auto)) return false;
+  return !!(await clientSecret()).trim();
+}
+
 async function hasApiPermission() {
   try { return await ext.permissions.contains({ origins: ['https://api.github.com/*'] }); }
   catch { return false; }
@@ -805,6 +1065,14 @@ async function createVerifyTask(rawUrl, name) {
   const url = MFL.normalizeGitHubUrl(String(rawUrl || ''));
   const settings = await getSettings();
   DBG.log('intent', '创建任务', { url, restored: url !== rawUrl, name, hash: settings.hash });
+
+  // 后台兜底门控：内容脚本已按实时状态判断过，这里防止旧标签页或直接调用绕过开关
+  const active = await isActiveNow(settings);
+  const hashAuto = !!(settings.hash && settings.hash.enabled && settings.hash.auto);
+  if (!active || !hashAuto) {
+    DBG.log('intent', '开关未开启，跳过直连', { active, hashAuto });
+    return { ok: false, fallback: true, reason: 'disabled' };
+  }
 
   const st = await getDirectStatus();
   if (!st || st.ready !== true) {
@@ -848,17 +1116,22 @@ async function createVerifyTask(rawUrl, name) {
     DBG.log('intent', '没有 api.github.com 权限，任务里不会有期望值');
   }
 
-  // 用与 DNR 规则相同的首选镜像构造 Gopeed 下载 URL
+  // 用与 DNR 规则相同的首选镜像构造 Gopeed 下载 URL；
+  // 源码包链接在开启拆分时 DNR 走 picked.archive，直连任务也必须走同一镜像
   const mirrors = await getMirrors();
   const picked = MFL.chooseMirrors(mirrors, settings);
-  const base = picked && picked.primary && MFL.normalizeBase(picked.primary.base);
+  const isArchive = /^https:\/\/(codeload\.github\.com\/|github\.com\/[^/]+\/[^/]+\/archive\/)/.test(url);
+  const chosen = isArchive ? (picked && picked.archive) : (picked && picked.primary);
+  const base = chosen && MFL.normalizeBase(chosen.base);
   const finalUrl = base ? base + '/' + url : url;
   const payload = {
     finalUrl, name: finalName, expected: expected || '', source,
     repo: meta.repo, tag: meta.tag, assetId: meta.assetId, size: meta.size, ts: Date.now(),
   };
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 12000);
+  // 本机服务冷启动 Gopeed 最多等 8 秒，再调 resolve + tasks 各最多 6 秒；前端留足余量，
+  // 避免与后端上限相等而误判失败，导致恢复原生下载后 Gopeed 任务也建成（双份下载）
+  const timer = setTimeout(() => ctrl.abort(), 25000);
   try {
     const r = await fetch((await directHost()) + '/dispatch', {
       method: 'POST',
@@ -917,9 +1190,9 @@ async function syncAlarms() {
     await ext.alarms.create(ALARM_LIST, { periodInMinutes: 720 });
   }
 
-  // 本机结果轮询只在接通过本机服务时排期，默认不空转唤醒 SW
-  const st = await getDirectStatus().catch(() => null);
-  await syncAlarmResult(!!(st && st.ready));
+  // 本机结果轮询按本地配置排期，不按此刻服务状态开关：
+  // 服务重启或短暂超时后，闹钟仍在，下一分钟自动恢复拉取
+  await syncAlarmResult(await resultPollingWanted(settings));
 }
 
 ext.alarms.onAlarm.addListener(async alarm => {
@@ -1161,12 +1434,27 @@ const handlers = {
 
   'direct-status': async () => Object.assign({ ok: true }, (await getDirectStatus(true)) || { ready: false }),
 
+  // 检查更新：先问本机服务（有缓存与完整发布说明），不可用时扩展直连 GitHub
+  'check-update': async msg => await checkUpdate(!!(msg && msg.force)),
+
+  // 设置页「自动获取密钥」按钮：强制立即配对一次
+  'pair-service': async () => {
+    const paired = await pairWithService(true);
+    directStatusCache = { at: 0, status: null };
+    const st = (await getDirectStatus(true)) || { ready: false };
+    await syncAlarmResult(await resultPollingWanted());
+    return Object.assign({ ok: paired, paired }, st);
+  },
+
   'set-client-secret': async msg => {
     const s = String((msg && msg.secret) || '').trim();
     if (s && s.length < 16) return { ok: false, reason: 'too-short' };
     await ext.storage.local.set({ clientSecret: s });
     directStatusCache = { at: 0, status: null };
-    return Object.assign({ ok: true }, (await getDirectStatus(true)) || { ready: false });
+    const st = (await getDirectStatus(true)) || { ready: false };
+    // 刚填好密钥可能就满足了轮询条件，顺手校正一次闹钟
+    await syncAlarmResult(await resultPollingWanted());
+    return Object.assign({ ok: true }, st);
   },
 
   'poll-outbox': async () => {
@@ -1583,6 +1871,8 @@ async function bootstrap(full) {
   if (first) {
     await ext.storage.local.set({ [K.settings]: JSON.parse(JSON.stringify(MFL.DEFAULT_SETTINGS)) });
   }
+  // 本机服务可能刚装好/刚换过密钥：发现没有密钥或鉴权失败时自动配对
+  pairWithService(false).catch(() => {});
   if (full || first) {
     await seedMirrors();
     await refreshPermissions();

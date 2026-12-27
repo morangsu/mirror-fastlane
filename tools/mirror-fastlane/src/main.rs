@@ -1,11 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Mutex, RwLock};
 use mirror_fastlane::{
-    config::Config, discover_download_dir, intents::IntentStore, load_mirror_hosts, log,
-    resolve_outbox_path, task, verify, webhook, State,
+    config::Config, config_gui, discover_download_dir, gopeed::resolve_gopeed_exe, intents::IntentStore,
+    load_mirror_hosts, log, resolve_outbox_path, setup, task, verify, webhook, State,
 };
 
 fn arg(name: &str) -> Option<String> {
@@ -18,26 +18,53 @@ fn has(name: &str) -> bool {
 }
 
 fn main() {
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mirror-fastlane.exe"));
+    let task_name = arg("--task-name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| setup::TASK_NAME.to_string());
+
+    // 提权后的自举阶段：只部署、注册并启动计划任务，随后退出；服务由计划任务以普通权限运行
+    if has("--setup-elevated") {
+        let data_dir = arg("--data-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| setup::default_data_dir(&exe_path));
+        let source_exe = arg("--source-exe").map(PathBuf::from).unwrap_or_else(|| exe_path.clone());
+        let user = arg("--user").unwrap_or_default();
+        let parent_pid = arg("--parent-pid").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let user_local_appdata = arg("--user-localappdata");
+        let user_appdata = arg("--user-appdata");
+        std::process::exit(setup::run_elevated(
+            &data_dir,
+            &source_exe,
+            &task_name,
+            &user,
+            parent_pid,
+            user_local_appdata,
+            user_appdata,
+        ));
+    }
+
+    let data_dir = arg("--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| setup::default_data_dir(&exe_path));
+
     let download_dir = arg("--download-dir")
         .map(PathBuf::from)
         .unwrap_or_else(discover_download_dir);
     let outbox = arg("--outbox")
         .map(PathBuf::from)
         .unwrap_or_else(|| resolve_outbox_path(&download_dir, None));
-    let state_file = arg("--state").map(PathBuf::from).unwrap_or_else(|| here.join("webhook-state.json"));
-    let log_file = arg("--log").map(PathBuf::from).unwrap_or_else(|| here.join("webhook-listener.log"));
-    let mirror_file = arg("--mirrors").map(PathBuf::from).unwrap_or_else(|| here.join("builtin-mirrors.json"));
+    let state_file = arg("--state").map(PathBuf::from).unwrap_or_else(|| data_dir.join("webhook-state.json"));
+    let log_file = arg("--log").map(PathBuf::from).unwrap_or_else(|| data_dir.join("webhook-listener.log"));
+    let mirror_file = arg("--mirrors").map(PathBuf::from).unwrap_or_else(|| data_dir.join("builtin-mirrors.json"));
     let token_file = arg("--token-file").map(PathBuf::from);
-    let default_token_file = here.join("auth.txt");
+    let default_token_file = data_dir.join("auth.txt");
     let no_net = has("--no-net");
     let no_notify = has("--no-notify");
-    let config_file = arg("--config").map(PathBuf::from).unwrap_or_else(|| here.join("config.json"));
+    let config_file = arg("--config").map(PathBuf::from).unwrap_or_else(|| data_dir.join("config.json"));
     let config = Config::load(&config_file);
-    let intent_file = arg("--intents").map(PathBuf::from).unwrap_or_else(|| here.join("intents.json"));
+    let intent_file = arg("--intents").map(PathBuf::from).unwrap_or_else(|| data_dir.join("intents.json"));
     let port = arg("--port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(config.port);
 
     let dirs = vec![download_dir.clone()];
@@ -68,7 +95,63 @@ fn main() {
         println!("direct_mode={}", config.direct_mode);
         println!("token_configured={}", config.token_configured());
         println!("gopeed_api_url={}", config.gopeed_api_url);
+        println!("gopeed_auto_launch={}", config.gopeed_auto_launch);
+        println!("gopeed_auto_exit={}", config.gopeed_auto_exit);
+        println!("startup_toast={}", config.startup_toast);
+        println!("gopeed_exe={}", resolve_gopeed_exe(&config.gopeed_path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "<not found>".into()));
         return;
+    }
+    // 诊断：直接弹一次启动提示 toast（用于验证提示样式；不影响服务）
+    if has("--toast-test") {
+        mirror_fastlane::toast::show_blocking("Mirror Fastlane", "服务已启动，正在后台运行");
+        return;
+    }
+
+    // —— 首次运行自举 ——
+    // 由任务计划程序拉起的进程（父进程 svchost.exe 等）和 `--service` 永不提权，
+    // 按现有配置直接以当前（普通）权限运行；手动双击/运行且尚未配置完成时走一次提权安装。
+    let from_task = setup::launched_by_task_scheduler();
+    let service_mode = has("--service");
+    let custom_paths = ["--config", "--state", "--log", "--mirrors", "--intents", "--token-file", "--outbox"]
+        .iter()
+        .any(|a| has(a));
+    if !service_mode && !from_task && !has("--no-setup") && !custom_paths {
+        if !setup::is_setup_complete(&data_dir, &exe_path, &task_name) {
+            std::process::exit(setup::bootstrap(&data_dir, &config_file, &exe_path, &task_name));
+        }
+        // 双击 exe 或显式 `--config-gui`：确保服务在跑 → 可关闭的启动 toast → 打开配置窗口
+        if (has("--config-gui") || setup::parent_is_explorer()) && !has("--no-ui") {
+            let started = config_gui::ensure_service_running(&exe_path, &task_name, port, &log_file);
+            let running = setup::port_open(port);
+            let cfg = Config::load(&config_file);
+            if cfg.startup_toast {
+                let body = if !running {
+                    "服务未能启动，请检查计划任务或日志"
+                } else if started {
+                    "服务已启动，正在后台运行"
+                } else {
+                    "服务已在后台运行"
+                };
+                mirror_fastlane::toast::show("Mirror Fastlane", body);
+            }
+            config_gui::open_config_window(&config_file, port);
+            return;
+        }
+        if setup::port_open(port) {
+            log(&log_file, &format!("服务已在运行（127.0.0.1:{} 已被监听），本次不重复启动", port));
+            return;
+        }
+    }
+
+    // 服务重启后无法确认旧 PID 仍由本服务拉起（也可能遇到 PID 复用），
+    // 因此不接管上次遗留的 Gopeed 进程，避免误结束用户手动打开的程序。
+    let mut initial_state = State::load(&state_file);
+    if initial_state.managed_pid != 0 {
+        initial_state.managed_pid = 0;
+        initial_state.managed_since = 0;
+        initial_state.save(&state_file);
     }
 
     let ctx = webhook::Context {
@@ -82,13 +165,19 @@ fn main() {
         mirror_hosts: load_mirror_hosts(&mirror_file),
         no_net,
         no_notify,
-        config,
-        intents: IntentStore::load(&intent_file),
-        state: State::load(&state_file),
-        gopeed_api_ok: Arc::new(AtomicBool::new(false)),
+        config_file,
+        config: RwLock::new(config),
+        intents: Mutex::new(IntentStore::load(&intent_file)),
+        state: Mutex::new(initial_state),
+        gopeed_api_ok: AtomicBool::new(false),
+        dispatch_active: AtomicUsize::new(0),
     };
-    if let Err(e) = webhook::serve(ctx, port) {
-        eprintln!("[Mirror Fastlane] 启动失败: {}", e);
+    // 把“镜像清单来自哪”写进启动日志，独立部署缺清单时便于排查
+    if !Path::new(&mirror_file).is_file() {
+        log(&ctx.log_file, &format!("镜像清单 {} 缺失，已回退到内置白名单（{} 个域名）",
+            mirror_file.display(), ctx.mirror_hosts.len()));
+    }
+    if let Err(_e) = webhook::serve(ctx, port) {
         std::process::exit(1);
     }
 }
