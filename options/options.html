@@ -234,7 +234,7 @@
   <h2 data-i18n="secRemote">远程清单</h2>
   <div class="card">
     <div class="row">
-      <div class="k"><b>启用远程清单</b><small>默认关闭。开启后会每 24 小时自动刷新一次（距上次成功获取不满 24 小时的不会重复请求），也可随时点「立即获取」</small></div>
+      <div class="k"><b>启用远程清单</b><small>默认关闭。开启后会每 24 小时自动刷新一次（距上次成功获取不满 24 小时的不会重复请求），也可随时点「立即获取」。优先直连；失败才经已授权镜像或 GitHub 页面直链。清单必须带有效签名，未签名 / 验签失败 / 空清单都会被拒绝。</small></div>
       <input type="checkbox" id="remoteEnabled">
     </div>
     <div class="hint" data-i18n="hintRemote">默认关闭：内置镜像开箱可用，不必启用远程清单。若一个镜像域名都没授权，清单可能取不到（此时会走直连或 GitHub 页面直链兜底）。</div>
@@ -243,7 +243,7 @@
       <input type="checkbox" id="remoteAllowDelete">
     </div>
     <div class="row">
-      <div class="k"><b>清单地址</b><small>JSON 格式，可用 <code>{"mirrors":[{"name":"x","base":"https://x"}]}</code> 或字符串数组</small></div>
+      <div class="k"><b>清单地址</b><small>JSON 格式，需带 ECDSA P-256 签名（<code>sig</code> 字段，公钥内置在扩展）。仅支持 https，且不能含用户名密码；自定义地址只直连，不经过镜像。</small></div>
       <input type="text" id="remoteUrl" placeholder="https://raw.githubusercontent.com/.../mirrors.json" data-i18n-placeholder="phRemoteUrl" style="max-width:420px">
     </div>
     <div class="row">

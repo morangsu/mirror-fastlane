@@ -19,6 +19,8 @@ const SCRIPT = join(ROOT, 'tools', 'verify-release.mjs');
 const V = '1.4.15';
 const SRC_PREFIX = `mirror-fastlane-source-${V}`;
 const sha256 = buf => createHash('sha256').update(buf).digest('hex');
+// 用生产私钥签过一次的清单夹具（内容固定，只有公钥能验；测试不需要接触私钥）
+const SIGNED_MIRRORS = readFileSync(join(ROOT, 'test', 'fixtures', 'signed-mirrors.json'), 'utf8');
 
 /* --------------------------- 极简 ZIP 写入（method=0 stored） --------------------------- */
 const CRC_TABLE = (() => {
@@ -144,10 +146,7 @@ function fresh() {
   const info = buildInfo(z);
   writeTo(dir, 'manifest.json', JSON.stringify({ name: 'fixture', version: V }, null, 2) + '\n');
   writeTo(dir, 'package.json', JSON.stringify({ name: 'fixture', version: V }, null, 2) + '\n');
-  writeTo(dir, 'data/builtin-mirrors.json', JSON.stringify({
-    updated: '2026-11-08',
-    mirrors: [{ name: 'A', base: 'https://a.example.com' }, { name: 'B', base: 'https://b.example.com' }],
-  }, null, 2) + '\n');
+  writeTo(dir, 'data/builtin-mirrors.json', SIGNED_MIRRORS);
   writeTo(dir, 'store/README.md', readmeFor(info));
   writeTo(dir, 'store/packages/build-info.json', JSON.stringify(info, null, 2) + '\n');
   for (const target of Object.keys(z)) {
@@ -226,6 +225,15 @@ try {
   r = run(d);
   expect('清单 schema 非法 → exit 1 且报「清单 schema」',
     r.code === 1 && r.out.includes('[FAIL]') && r.out.includes('清单 schema'), `exit=${r.code}\n${r.out}`);
+
+  /* 5b) 清单签名坏：内容被改动但签名未更新（schema 仍合法） */
+  d = fresh(); dirs.push(d);
+  const tampered = readJson(join(d, 'data/builtin-mirrors.json'));
+  tampered.mirrors[0].name = 'TAMPERED';
+  writeJson(join(d, 'data/builtin-mirrors.json'), tampered);
+  r = run(d);
+  expect('清单被篡改 / 验签失败 → exit 1 且报「清单签名」',
+    r.code === 1 && r.out.includes('[FAIL]') && r.out.includes('清单签名'), `exit=${r.code}\n${r.out}`);
 
   /* 6) 缺包：删掉 edge zip */
   d = fresh(); dirs.push(d);

@@ -67,7 +67,9 @@ Node 侧合计 **519 项**（290 单测 + 7 日志 + 15 内容脚本 + 10 清单
 
 `.github/workflows/test.yml`：push / PR 跑纯 Node 测试（构建、逻辑单测、schema、发版体检回归）；另外用 Chrome for Testing + Xvfb 跑一遍 42 项真浏览器冒烟，**该步骤是顾问式的**（`continue-on-error`）—— Chrome 157 在 runner 容器里不会把本扩展的 MV3 service worker 暴露成 CDP 目标，扩展装得上、设置页开得了，但冒烟依赖的 SW 会话断言跑不了，所以只保证能跑、日志可查，不阻塞合并。本机的冒烟仍是阻塞式。
 
-`.github/workflows/update-mirrors.yml`：每天按 `git.mxg.pub` 的 success 列表刷新 `data/builtin-mirrors.json`，校验通过才提交。清单的合并规则见 [how-it-works.md](./how-it-works.md#清单会自动更新)。
+`.github/workflows/update-mirrors.yml`：每天按 `git.mxg.pub` 的 success 列表刷新 `data/builtin-mirrors.json`，校验 schema 并用 `node tools/sign-mirrors.mjs --verify` 验签通过才提交。清单的合并规则见 [how-it-works.md](./how-it-works.md#清单会自动更新)。
+
+清单签名：`lib/core.js` 内置 ECDSA P-256 公钥（kid `mfl-list-p256-2026-12`），私钥不入仓库——本机放在仓库外（如工作区 `.secrets/mirror-fastlane-list-signing-key.txt`），GitHub Actions 用仓库 Secret `MFL_LIST_SIGNING_KEY`（PKCS#8 DER 的 base64 一行）。本地刷新清单时用 `node tools/refresh-mirrors.mjs --key-file <私钥文件>` 或把私钥放进环境变量 `MFL_LIST_SIGNING_KEY`；给已有清单补签名用 `node tools/sign-mirrors.mjs --key-file <文件>`；验签用 `node tools/sign-mirrors.mjs --verify`。换钥匙时同时改 `LIST_SIGNING_KEY_ID` / `LIST_SIGNING_PUBLIC_JWK` 并重新签名清单。
 
 ## 打包与上架
 

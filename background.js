@@ -51,6 +51,12 @@ const DIRECT_HOST = 'http://127.0.0.1:19317';
 const LIST_REFRESH_MS = 24 * 3600 * 1000;   // 远程清单超过这个时间没取到过就自动拉一次
 const LIST_RETRY_MS = 30 * 60 * 1000;       // 失败后的最小重试间隔：避免每次 SW 唤醒都重打一遍候选源
 const LIST_DELETE_MS = 24 * 3600 * 1000;    // 镜像连续缺失超过这个时间才从列表移除（抗抖动）
+const LIST_FETCH_TIMEOUT_MS = 8000;          // 单个清单来源超时
+const LIST_FETCH_BUDGET_MS = 25000;         // 整轮清单获取总预算（直连 → 镜像 → 页面兜底）
+const LIST_MAX_BYTES = 256 * 1024;          // 清单响应体上限：防恶意/异常大响应拖垮 SW
+const LIST_MAX_MIRROR_CANDIDATES = 4;       // 经镜像拉清单最多试前几个（按分数）
+// 内容脚本只允许调用这三类消息；其余配置/密钥/清单操作只允许扩展页（options/popup/verify）调用
+const CONTENT_SCRIPT_TYPES = new Set(['badge-info', 'intent', 'maybe-probe']);
 const RAW_SAMPLE_WINDOW_MS = 30 * 60 * 1000;
 const RAW_PENDING_TTL_MS = 20000;           // 发起后 20s 还没结果 → 记为「无法观测」，不算进分母
 const RAW_PENDING_MAX = 40;
@@ -147,7 +153,7 @@ async function seedMirrors() {
       if (!h || have.has(h) || removed[h]) return;
       have.add(h);
       adds.push({
-        id: MFL.idFromBase(base),
+        id: MFL.uniqueMirrorId(list.concat(adds), base),
         name: m.name || h,
         base,
         enabled: true,
@@ -423,13 +429,14 @@ async function probeAll(reason, onlyIds, onlyBases) {
   if (!targets.length) return { probed: 0, skipped: 'fresh-or-cached' };
 
   const results = await runProbe(targets, PROBE_CONCURRENCY);
-  const map = new Map(results.map(r => [r.mirror.id, r]));
+  // 以规范化 base 为键（id 会因 a-b.com / a.b.com 撞车，不能用来合并探测结果）
+  const map = new Map(results.map(r => [MFL.mirrorKey(r.mirror), r]));
   const probedAt = Date.now();
 
   // 用「执行时」的最新列表合并，且只覆盖探测相关字段：
   // 用户在这几十秒里停用/删除/改名的镜像不会被旧快照写回来，也不会被重新加回来。
   await mutateMirrors(latest => latest.map(m => {
-    const r = map.get(m.id);
+    const r = map.get(MFL.mirrorKey(m));
     if (!r) return m;
     if (!r.permitted) {
       return Object.assign({}, m, { permitted: false, stats: Object.assign({}, m.stats, { lastError: '未授权，无法测速' }) });
@@ -470,12 +477,13 @@ async function probeRawAll(reason) {
   const results = [];
   for (let i = 0; i < allowed.length; i += PROBE_CONCURRENCY) {
     const batch = allowed.slice(i, i + PROBE_CONCURRENCY);
-    results.push(...await Promise.all(batch.map(async m => ({ id: m.id, raw: await probeRawOne(m) }))));
+    results.push(...await Promise.all(batch.map(async m => ({ base: MFL.mirrorKey(m), raw: await probeRawOne(m) }))));
   }
-  const map = new Map(results.map(r => [r.id, r.raw]));
-  await mutateMirrors(latest => latest.map(m => map.has(m.id)
-    ? Object.assign({}, m, { rawStats: nextRawStats(m.rawStats, map.get(m.id)) })
-    : m));
+  const map = new Map(results.map(r => [r.base, r.raw]));
+  await mutateMirrors(latest => latest.map(m => {
+    const k = MFL.mirrorKey(m);
+    return map.has(k) ? Object.assign({}, m, { rawStats: nextRawStats(m.rawStats, map.get(k)) }) : m;
+  }));
   const rules = await applyRules();
   dbg('raw', 'raw 分片重测完成', { reason, probed: results.length, rules: rules && rules.count });
   return { probed: results.length, rules };
@@ -491,60 +499,139 @@ function pickIncoming(data) {
   return null;
 }
 
+/** 读取 JSON 响应体，硬上限 maxBytes；超限 / 非 JSON 抛带 code 的错误 */
+async function readJsonLimited(res, maxBytes) {
+  const fail = code => { const e = new Error(code); e.code = code; return e; };
+  const declared = Number(res.headers.get('content-length') || 0);
+  if (declared && declared > maxBytes) {
+    try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* ignore */ }
+    throw fail('too-large');
+  }
+  let buf;
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          throw fail('too-large');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    buf = out;
+  } else {
+    const ab = await res.arrayBuffer();
+    if (ab.byteLength > maxBytes) throw fail('too-large');
+    buf = new Uint8Array(ab);
+  }
+  let text;
+  try { text = new TextDecoder().decode(buf); } catch { throw fail('bad-json'); }
+  try { return JSON.parse(text); } catch { throw fail('bad-json'); }
+}
+
 async function fetchRemoteList() {
   const settings = await getSettings();
   const cfg = settings.remoteList || {};
   if (!cfg.enabled) { dbg('list', '远程清单未启用，直接返回'); return { ok: false, reason: 'not-enabled' }; }
 
-  // 地址留空就用默认（仓库里的 mirrors.json），不用手填
+  // 地址留空就用默认（仓库里的 mirrors.json），不用手填；只接受 https 且不含用户名密码
   const rawUrl = String(cfg.url || MFL.DEFAULT_SETTINGS.remoteList.url).trim();
-  if (!rawUrl) return { ok: false, reason: 'no-url' };
+  const parsedUrl = MFL.parseRemoteListUrl(rawUrl);
+  if (!parsedUrl) {
+    dbg('list', '清单地址不合法（仅允许 https，且不能带凭据）', { url: rawUrl.slice(0, 120) });
+    return { ok: false, reason: 'bad-url' };
+  }
   // 记「尝试时间」：失败也要记，否则每次 SW 唤醒都会重新串行重试所有候选源
   await ext.storage.local.set({ [K.listAttempt]: Date.now() });
-  dbg('list', '开始获取远程清单', { url: rawUrl, enabled: cfg.enabled });
+  dbg('list', '开始获取远程清单（直连优先 + 签名校验）', { url: parsedUrl, enabled: true });
 
   const mirrors = await getMirrors();
-  const candidates = [];
-  mirrors.filter(m => m.enabled && m.permitted).sort((a, b) => (b.score || 0) - (a.score || 0))
-    .forEach(m => candidates.push({ via: m.name, url: String(m.base).replace(/\/+$/, '') + '/' + rawUrl }));
-  candidates.push({ via: '直连', url: rawUrl });
-  // github.com 已在必需 host 权限里，页面形态的 raw 地址可作为最后一道兜底；
-  // 它会 302 回 raw.githubusercontent.com，没拿到那个可选权限时可能失败，所以不承诺成功。
-  const pageUrl = rawUrl.replace(
-    /^https:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/(.+)$/,
-    'https://github.com/$1/$2/raw/$3');
-  if (pageUrl !== rawUrl) candidates.push({ via: 'GitHub 页面直链', url: pageUrl });
+  const candidates = [{ via: '直连', url: parsedUrl }];
+  let u = null;
+  try { u = new URL(parsedUrl); } catch { u = null; }
+  // 只有默认 raw.githubusercontent.com 地址才适合拼「镜像前缀」与 github.com 页面直链兜底；
+  // 自定义其它 https 地址只直连，避免把任意 URL 拼到镜像后面。
+  if (u && u.hostname.toLowerCase() === 'raw.githubusercontent.com') {
+    mirrors.filter(m => m.enabled && m.permitted)
+      .sort((a, b) => (b.score || 0) - (a.score || 0))
+      .slice(0, LIST_MAX_MIRROR_CANDIDATES)
+      .forEach(m => candidates.push({ via: m.name, url: String(m.base).replace(/\/+$/, '') + '/' + parsedUrl }));
+    const rawPrefix = 'https://raw.githubusercontent.com/';
+    if (parsedUrl.indexOf(rawPrefix) === 0) {
+      const seg = parsedUrl.slice(rawPrefix.length).split('/');
+      if (seg.length >= 3) {
+        const pageUrl = 'https://github.com/' + seg[0] + '/' + seg[1] + '/raw/' + seg.slice(2).join('/');
+        candidates.push({ via: 'GitHub 页面直链', url: pageUrl });
+      }
+    }
+  }
 
   const tried = [];
-  dbg('list', '候选来源', candidates.map(c => c.via));
+  const skipText = {
+    'bad-shape': '清单格式无法识别',
+    empty: '清单为空',
+    'too-many': '条目超过上限 ' + MFL.MAX_REMOTE_LIST_ITEMS,
+  };
+  const started = Date.now();
+  dbg('list', '候选来源（直连优先）', candidates.map(c => c.via));
   for (const c of candidates) {
+    const left = LIST_FETCH_BUDGET_MS - (Date.now() - started);
+    if (left < 500) { tried.push({ via: c.via, err: '总超时跳过' }); break; }
     try {
-      const res = await fetch(c.url, { cache: 'no-store', credentials: 'omit', signal: AbortSignal.timeout(10000) });
+      const res = await fetch(c.url, {
+        cache: 'no-store', credentials: 'omit', redirect: 'follow',
+        signal: AbortSignal.timeout(Math.min(LIST_FETCH_TIMEOUT_MS, left)),
+      });
       if (!res.ok) {
+        if (res.body && typeof res.body.cancel === 'function') { try { await res.body.cancel(); } catch { /* ignore */ } }
         tried.push({ via: c.via, err: 'HTTP ' + res.status });
         dbg('list', '清单来源失败', { via: c.via, err: 'HTTP ' + res.status, url: c.url });
         continue;
       }
-      const data = await res.json();
+      let data;
+      try { data = await readJsonLimited(res, LIST_MAX_BYTES); }
+      catch (e) {
+        const why = (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) ? '超时'
+          : (e && e.code === 'too-large') ? ('响应超过 ' + Math.round(LIST_MAX_BYTES / 1024) + ' KB')
+            : (e && e.code === 'bad-json') ? '返回的不是 JSON' : '读取响应失败';
+        tried.push({ via: c.via, err: why });
+        dbg('list', '清单来源失败', { via: c.via, err: why, url: c.url });
+        continue;
+      }
+      const vr = await MFL.verifyListSignature(data);
+      if (!vr.ok) {
+        const why = '签名校验失败（' + vr.reason + '）';
+        tried.push({ via: c.via, err: why });
+        dbg('list', '清单签名校验失败', { via: c.via, reason: vr.reason, url: c.url });
+        continue;
+      }
       const r = await applyRemoteList(data);
-      if (r.skipped === 'bad-shape') {
-        // 形状不认识（比如把 git.mxg.pub 的 {data:[...]} 直接填成清单地址）：
-        // 当作这次来源失败，换下一个候选，绝不按「空清单」去删镜像
-        tried.push({ via: c.via, err: '清单格式无法识别' });
-        dbg('list', '清单格式无法识别', { via: c.via, url: c.url });
+      if (r.skipped) {
+        const why = skipText[r.skipped] || ('无法应用（' + r.skipped + '）');
+        tried.push({ via: c.via, err: why });
+        dbg('list', '清单被拒绝', { via: c.via, skipped: r.skipped, url: c.url });
         continue;
       }
       await ext.storage.local.set({
-        [K.listFetched]: { at: Date.now(), via: c.via, added: r.added, removed: r.removed, ok: true },
+        [K.listFetched]: { at: Date.now(), via: c.via, added: r.added, removed: r.removed, ok: true, signed: true, kid: data.sig.kid },
       });
       await applyRules();
-      dbg('list', '清单获取成功', { via: c.via, added: r.added, removed: r.removed });
-      return { ok: true, via: c.via, added: r.added, removed: r.removed };
+      dbg('list', '清单获取成功（已验签）', { via: c.via, added: r.added, removed: r.removed, kid: data.sig.kid });
+      return { ok: true, via: c.via, added: r.added, removed: r.removed, signed: true };
     } catch (e) {
-      // 把每个来源的失败原因带回去，界面才能说清是哪一步挂了
-      const why = (e && e.name === 'TimeoutError') ? '超时'
-        : (e && (e.name === 'SyntaxError' || /JSON/i.test(String(e.message)))) ? '返回的不是 JSON'
-          : '连接失败';
+      const why = (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) ? '超时' : '连接失败';
       tried.push({ via: c.via, err: why });
       dbg('list', '清单来源失败', { via: c.via, err: why, detail: String(e && e.message ? e.message : e).slice(0, 120), url: c.url });
     }
@@ -591,6 +678,9 @@ async function applyRemoteList(data) {
   const incoming = pickIncoming(data);
   // 形状不认识 → 明确报错，让上层换下一个候选源；不能折成空数组（那会触发 24h 删除）
   if (!incoming) return { added: 0, removed: 0, skipped: 'bad-shape' };
+  // 空清单 / 超限清单一律当失败：不记录成功、不推进 24h 闸门、不做缺失判定
+  if (!incoming.length) return { added: 0, removed: 0, skipped: 'empty' };
+  if (incoming.length > MFL.MAX_REMOTE_LIST_ITEMS) return { added: 0, removed: 0, skipped: 'too-many' };
   const settings = await getSettings();
   const rl = settings.remoteList || {};
   let res;
@@ -600,6 +690,7 @@ async function applyRemoteList(data) {
     res = MFL.syncMirrors(cur, incoming, {
       allowDelete: rl.allowDelete !== false,
       deleteAfterMs: LIST_DELETE_MS,
+      maxTotal: MFL.MAX_MIRRORS_TOTAL,
     }, Date.now(), o[K.listMissing] || {});
     return (res.added || res.removed) ? res.list : undefined;
   });
@@ -1245,6 +1336,13 @@ const handlers = {
 
   'save-settings': async msg => {
     const prev = await getSettings();
+    const patchRl = msg.patch && msg.patch.remoteList;
+    if (patchRl && patchRl.url !== undefined) {
+      const u = String(patchRl.url || '').trim();
+      if (u && !MFL.parseRemoteListUrl(u)) {
+        return { ok: false, error: '清单地址必须是 https://（且不含用户名密码）' };
+      }
+    }
     const next = await setSettings(msg.patch || {});
     // 启用远程清单时，「允许删除镜像」默认打开（显式 false 才关）
     if (next.remoteList && next.remoteList.enabled && next.remoteList.allowDelete === undefined) {
@@ -1278,7 +1376,7 @@ const handlers = {
     await mutateMirrors(async cur => {
       if (cur.some(m => MFL.hostOf(m.base) === MFL.hostOf(base))) { duplicate = true; return undefined; }
       return cur.concat([{
-        id: MFL.idFromBase(base),
+        id: MFL.uniqueMirrorId(cur, base),
         name: msg.name || MFL.hostOf(base),
         base,
         enabled: true,
@@ -1362,8 +1460,9 @@ const handlers = {
     const verdict = MFL.evaluateProbe(r);
     const raw = verdict.ok ? await probeRawOne(m) : null;
     const at = Date.now();
+    const targetBase = MFL.mirrorKey(m);
     await mutateMirrors(latest => latest.map(x => {
-      if (x.id !== m.id || MFL.hostOf(x.base) !== MFL.hostOf(m.base)) return x;
+      if (MFL.mirrorKey(x) !== targetBase) return x;
       const fail = verdict.ok ? 0 : ((x.stats && x.stats.failures) || 0) + 1;
       return Object.assign({}, x, {
         healthy: fail < 3,
@@ -1500,6 +1599,19 @@ function briefResult(r) {
 
 ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const type = msg && msg.type;
+  // 来源校验：内容脚本（github.com 页面）只允许调用白名单消息；其余（配置、密钥、清单、自检等）仅扩展页可用
+  if (sender && sender.id && ext.runtime.id && sender.id !== ext.runtime.id) {
+    sendResponse({ ok: false, error: 'forbidden sender' });
+    return false;
+  }
+  const senderUrl = String((sender && sender.url) || '');
+  const isExtPage = senderUrl.indexOf('chrome-extension://') === 0 || senderUrl.indexOf('moz-extension://') === 0;
+  const fromContentScript = !!(sender && sender.tab) && !isExtPage;
+  if (fromContentScript && !CONTENT_SCRIPT_TYPES.has(type)) {
+    dbg('msg', '拒绝内容脚本调用 ' + type);
+    sendResponse({ ok: false, error: 'forbidden sender' });
+    return false;
+  }
   const loud = !!type && !QUIET_MSG.has(type);
   if (loud) dbg('msg', '后台收到 ' + type, {
     from: sender && sender.tab ? 'tab:' + sender.tab.id : 'ext',
@@ -1707,7 +1819,8 @@ async function switchMirror() {
   if (ranked.length < 2) return { ok: false, reason: 'no-alternative' };
   const best = MFL.chooseMirrors(mirrors, settings).primary;
   if (!best) return { ok: false, reason: 'no-mirror' };
-  await mutateMirrors(list => list.map(m => m.id === best.id
+  const bestBase = MFL.mirrorKey(best);
+  await mutateMirrors(list => list.map(m => MFL.mirrorKey(m) === bestBase
     ? Object.assign({}, m, {
       healthy: false,
       stats: Object.assign({}, m.stats, { failures: (m.stats.failures || 0) + 1, lastError: '手动换镜像' }),

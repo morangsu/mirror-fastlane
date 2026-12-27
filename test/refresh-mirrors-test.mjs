@@ -6,21 +6,31 @@
  */
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { generateKeyPairSync } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const require = createRequire(import.meta.url);
+const MFL = require('../lib/core.js');
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SCRIPT = join(ROOT, 'tools', 'refresh-mirrors.mjs');
 const TMP = mkdtempSync(join(tmpdir(), 'mfl-refresh-'));
+
+// 测试用临时 ECDSA P-256 钥匙：只用于确认脚本会签名且输出可被对应公钥验证
+const { privateKey: TEST_PRIV, publicKey: TEST_PUB } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const TEST_KEY_B64 = TEST_PRIV.export({ format: 'der', type: 'pkcs8' }).toString('base64');
+const TEST_PUB_JWK = TEST_PUB.export({ format: 'jwk' });
 
 let pass = 0, fail = 0;
 const ok = (name, cond) => { if (cond) pass++; else { fail++; console.log('  ✗ ' + name); } };
 const eq = (name, got, want) => ok(name + ' → got ' + JSON.stringify(got) + ' want ' + JSON.stringify(want),
   JSON.stringify(got) === JSON.stringify(want));
 
-function run(args) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8' });
+function run(args, envOverride) {
+  const env = Object.assign({}, process.env, { MFL_LIST_SIGNING_KEY: TEST_KEY_B64 }, envOverride || {});
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, encoding: 'utf8', env });
   return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
 }
 const rd = p => JSON.parse(readFileSync(p, 'utf8'));
@@ -59,6 +69,20 @@ ok('合并：源撤下的 auto 条目已移除', !bases(out1).includes('https://
 ok('合并：非 success 项被丢弃', !bases(out1).includes('https://dead.example'));
 eq('合并：重复 host 只留一条', bases(out1).filter(b => b === 'https://n1.example').length, 1);
 ok('合并：路径被截断成根地址', bases(out1).includes('https://n1.example'));
+
+/* ------------------------ 1.1 输出必须带可验证签名 ------------------------ */
+const doc1 = rd(out1);
+ok('签名：输出带 sig（alg / kid / value）',
+  !!(doc1.sig && doc1.sig.alg === MFL.LIST_SIGNING_ALG && doc1.sig.kid === MFL.LIST_SIGNING_KEY_ID && doc1.sig.value));
+let vSig = await MFL.verifyListSignature(doc1, { jwk: TEST_PUB_JWK, kid: MFL.LIST_SIGNING_KEY_ID });
+ok('签名：可用对应公钥验证通过', vSig.ok, JSON.stringify(vSig));
+const badDoc = JSON.parse(JSON.stringify(doc1));
+badDoc.mirrors[0].name = 'tampered';
+vSig = await MFL.verifyListSignature(badDoc, { jwk: TEST_PUB_JWK, kid: MFL.LIST_SIGNING_KEY_ID });
+ok('签名：篡改内容后验签失败', !vSig.ok && vSig.reason === 'bad-signature', JSON.stringify(vSig));
+const noSig = JSON.parse(JSON.stringify(doc1)); delete noSig.sig;
+vSig = await MFL.verifyListSignature(noSig, { jwk: TEST_PUB_JWK, kid: MFL.LIST_SIGNING_KEY_ID });
+ok('签名：缺 sig 判为 unsigned', !vSig.ok && vSig.reason === 'unsigned', JSON.stringify(vSig));
 
 /* -------------------- 1.5 源换了地址：新地址覆盖旧地址 -------------------- */
 const out1b = join(TMP, 'out1b.json');
@@ -134,6 +158,22 @@ eq('replace：只剩源数据', bases(out2).sort(), ['https://a1.example', 'http
 r = run(['--from']);
 ok('--from 缺参数：非零退出', r.code !== 0);
 ok('--from 缺参数：明确报错', /--from 后面要跟/.test(r.out));
+
+/* ----------------------- 6.1 缺私钥绝不写未签名清单 ----------------------- */
+const outNoKey = join(TMP, 'out-nokey.json');
+writeFileSync(outNoKey, '{"sentinel":true}\n');
+r = run(['--from', src1, '--out', outNoKey], { MFL_LIST_SIGNING_KEY: '' });
+ok('缺私钥：非零退出', r.code !== 0, r.out);
+ok('缺私钥：明确提示缺少签名私钥', /缺少清单签名私钥/.test(r.out), r.out);
+eq('缺私钥：目标文件保持原样', readFileSync(outNoKey, 'utf8'), '{"sentinel":true}\n');
+
+/* ------------------------- 6.2 --key-file 可用 ------------------------- */
+const keyFile = join(TMP, 'key.txt');
+writeFileSync(keyFile, TEST_KEY_B64 + '\n');
+const outKeyFile = join(TMP, 'out-keyfile.json');
+r = run(['--from', src1, '--out', outKeyFile, '--key-file', keyFile], { MFL_LIST_SIGNING_KEY: '' });
+eq('--key-file：退出码 0', r.code, 0);
+ok('--key-file：输出带签名', !!(rd(outKeyFile).sig && rd(outKeyFile).sig.value));
 
 /* ------------------------------ 7. --dry ------------------------------ */
 const out3 = join(TMP, 'out3.json');

@@ -88,5 +88,10 @@
       "base": "https://ghfile.geekertao.top",
       "auto": true
     }
-  ]
+  ],
+  "sig": {
+    "alg": "ECDSA-P256-SHA256",
+    "kid": "mfl-list-p256-2026-12",
+    "value": "6Suw1pGYPARXnGvFRV6g0xvXBpPUpUsAjscyKWtG7c/z/8pzg+rSFjX5bAB96CfecHwIwJxXvc/j5saIEsIsOw=="
+  }
 }

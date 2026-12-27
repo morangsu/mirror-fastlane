@@ -172,7 +172,7 @@
     "message": "When the status says \"Needs permission\", click Authorize: the browser will ask once, for that mirror host only."
   },
   "hintRemote": {
-    "message": "Off by default: built-in mirrors work out of the box. If no mirror host is authorized, the list may be unreachable (direct fetch or the GitHub page URL is used as fallback)."
+    "message": "Off by default: built-in mirrors work out of the box. The list must carry a valid signature verifiable with the built-in public key; direct fetch is tried first, then authorized mirrors or the GitHub page URL as fallback (signature is always verified). Unsigned, invalid-signature or empty lists are rejected."
   },
   "hintRaw": {
     "message": "Off by default. Turning it on requests access to raw.githubusercontent.com plus the current raw shard hosts, so the extension can measure real raw request failures. Only top-level navigation/downloads are rewritten; page fetch and images are untouched."

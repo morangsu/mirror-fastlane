@@ -30,13 +30,19 @@ jobs:
         with:
           node-version: '24'
 
-      - name: 刷新清单（整段覆盖写入，源为空则失败且不覆盖）
+      - name: 刷新清单（整段覆盖写入，源为空则失败且不覆盖；需已配置签名私钥）
+        env:
+          MFL_LIST_SIGNING_KEY: ${{ secrets.MFL_LIST_SIGNING_KEY }}
         run: node tools/refresh-mirrors.mjs
 
       # 刷新写出后立即校验 schema。校验失败 → 本步骤非零退出 →
       # 后续提交步骤不会被调度（本 workflow 未设置强制执行的 if 条件），坏清单绝不进 main。
       - name: 校验清单（schema 不合法则拒绝提交）
         run: node tools/validate-mirrors.mjs
+
+      # 验签失败同样阻断提交：清单必须能用扩展内置公钥验证（secret 缺失 / 钥匙不匹配都会在这里失败）
+      - name: 校验清单签名（验签失败拒绝提交）
+        run: node tools/sign-mirrors.mjs --verify
 
       - name: 有变化才提交
         run: |

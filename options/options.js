@@ -41,6 +41,7 @@ const TOAST_EN = {
   '已添加，正在测速…': 'Added, probing…',
   '页面还没加载完，稍等一下再点': 'Still loading, try again in a moment',
   '清单地址必须是 https://': 'List URL must start with https://',
+  '清单地址必须是 https://（不含用户名密码）': 'List URL must be https:// without embedded credentials',
   '请先勾选「启用远程清单」': 'Enable the remote list first',
   '测速完成': 'Probing finished',
   '内置镜像都已授权': 'All built-in mirrors are authorized',
@@ -307,7 +308,7 @@ function render() {
   const lf = state.listFetched;
   $('remoteInfo').textContent = lf
     ? (lf.ok
-      ? MFL.relativeTime(lf.at) + '，经 ' + (lf.via || '直连') + '，新增 ' + (lf.added || 0) + ' 个'
+      ? MFL.relativeTime(lf.at) + '，经 ' + (lf.via || '直连') + (lf.signed ? ' · 签名已校验' : '') + '，新增 ' + (lf.added || 0) + ' 个'
         + (lf.removed ? '，移除 ' + lf.removed + ' 个' : '')
       : MFL.relativeTime(lf.at) + '，全部失败')
     : '从未';
@@ -784,7 +785,7 @@ $('addBtn').addEventListener('click', async () => {
   $('newBase').value = ''; $('newName').value = '';
   toast('已添加，正在测速…');
   const m = (state.mirrors || []).find(x => MFL.hostOf(x.base) === MFL.hostOf(base));
-  if (m) await send('probe-one', { id: m.id });
+  if (m) await send('probe-one', { id: m.id, base: m.base });
 });
 
 function bindToggle(id, patchFn) {
@@ -1084,7 +1085,7 @@ $('remoteAllowDelete').addEventListener('change', async e => {
 
 $('remoteUrl').addEventListener('change', async e => {
   const url = e.target.value.trim();
-  if (url && !/^https:\/\//i.test(url)) return toast('清单地址必须是 https://');
+  if (url && !MFL.parseRemoteListUrl(url)) return toast('清单地址必须是 https://（不含用户名密码）');
   await send('save-settings', { patch: { remoteList: Object.assign({}, state.settings.remoteList, { url }) } });
 });
 
@@ -1094,7 +1095,7 @@ $('fetchList').addEventListener('click', async () => {
   // 后台读到的还是旧值（甚至空地址），就会报「未启用 / 地址为空」。
   // 输入框留空 = 用内置默认地址，不要在这里拦下；后台也是这么兜底的
   const url = $('remoteUrl').value.trim() || MFL.DEFAULT_SETTINGS.remoteList.url;
-  if (!/^https:\/\//i.test(url)) return toast('清单地址必须是 https://');
+  if (!MFL.parseRemoteListUrl(url)) return toast('清单地址必须是 https://（不含用户名密码）');
   const enabled = $('remoteEnabled').checked;
   if (!enabled) return toast('请先勾选「启用远程清单」');
 
@@ -1109,12 +1110,15 @@ $('fetchList').addEventListener('click', async () => {
   const REASON = {
     'not-enabled': '未启用远程清单',
     'no-url': '清单地址为空',
+    'bad-url': '清单地址不合法（只允许 https，且不含用户名密码）',
     'all-failed': '所有来源都失败',
     disabled: '未启用远程清单',
-    'bad-shape': '清单格式无法识别（应为 {"mirrors":[{"name":"x","base":"https://x"}]}）',
+    'bad-shape': '清单格式无法识别（应为带 sig 签名的 {"mirrors":[...]}）',
+    'empty': '清单为空',
+    'too-many': '条目超过上限',
   };
   if (r && r.ok) {
-    toast('已通过 ' + r.via + ' 获取，新增 ' + (r.added || 0) + ' 个' + (r.removed ? '，移除 ' + r.removed + ' 个' : ''));
+    toast('已通过 ' + r.via + ' 获取（签名已校验），新增 ' + (r.added || 0) + ' 个' + (r.removed ? '，移除 ' + r.removed + ' 个' : ''));
   } else {
     let msg = REASON[r && r.reason] || (r && r.reason) || '未知';
     if (r && Array.isArray(r.tried) && r.tried.length) {
@@ -1151,8 +1155,8 @@ async function grantMany(targets, label) {
 
   // 以浏览器的真实状态回填 permitted（比直接写 true 可靠），再只测这一批
   const r = await send('refresh-permissions');
-  const ids = new Set(targets.map(m => m.id));
-  const still = ((r && r.state && r.state.mirrors) || []).filter(m => ids.has(m.id) && !m.permitted);
+  const bases = new Set(targets.map(m => m.base));
+  const still = ((r && r.state && r.state.mirrors) || []).filter(m => bases.has(m.base) && !m.permitted);
   if (still.length) {
     toast('还有 ' + still.length + ' 个域名浏览器未真正授予，请在「站点访问权限」里确认');
   } else {

@@ -126,7 +126,7 @@ The only remote data is an optional mirror list, which is parsed as JSON with a 
 - notifications：可选，用于把新校验结果弹成浏览器通知；拒绝不影响任何核心功能。
 - declarativeNetRequest：把匹配 GitHub release / 源码包格式的请求重定向到镜像，本地生成 1~2 条规则，不读请求体、不改响应。
 - 主机权限：github.com 用于插入徽章并让改写覆盖该域请求；codeload 用于源码包（默认关）；可选 `https://*/*` 逐域授权、仅用于测速，拒绝不影响改写。
-- 远程代码：无，全部代码在包内，远程清单只当 JSON 解析。
+- 远程代码：无，全部代码在包内，远程清单只当 JSON 解析，且必须通过内置公钥的 ECDSA P-256 签名校验。
 
 ## 已知限制（主动申明，减少来回）
 

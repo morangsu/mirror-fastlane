@@ -23,6 +23,7 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const MFL = require('../lib/core.js');
+import { loadPrivateKey, signMirrorsDoc, KEY_FILE_ARG } from './list-signing.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const SRC = process.env.MFL_MIRROR_SOURCE || 'https://git.mxg.pub/api/github/list';
@@ -33,6 +34,8 @@ const FROM_IDX = process.argv.indexOf('--from');
 const FROM = FROM_IDX >= 0 ? process.argv[FROM_IDX + 1] : null;   // 离线：--from <本地json>
 const OUT_IDX = process.argv.indexOf('--out');
 const OUT = OUT_IDX >= 0 ? process.argv[OUT_IDX + 1] : null;
+const KEY_IDX = process.argv.indexOf(KEY_FILE_ARG);
+const KEY_FILE = KEY_IDX >= 0 ? process.argv[KEY_IDX + 1] : null;   // 签名私钥文件（否则读 MFL_LIST_SIGNING_KEY）
 
 /** 兼容 {data:[...]} / {mirrors:[...]} / [...] */
 function pickArray(d) {
@@ -77,6 +80,9 @@ async function main() {
   const outPath = OUT ? path.resolve(ROOT, OUT) : path.join(ROOT, 'data', 'builtin-mirrors.json');
   if (FROM_IDX >= 0 && !FROM) throw new Error('--from 后面要跟本地 JSON 文件路径');
   if (OUT_IDX >= 0 && !OUT) throw new Error('--out 后面要跟输出文件路径');
+  if (KEY_IDX >= 0 && !KEY_FILE) throw new Error(KEY_FILE_ARG + ' 后面要跟私钥文件路径');
+  // 先加载签名私钥：缺少私钥直接失败，绝不写出未签名清单
+  const { key, publicJwk } = await loadPrivateKey({ keyFile: KEY_FILE ? path.resolve(KEY_FILE) : null });
 
   /* ---------------------------- 1. 取源数据 ---------------------------- */
   const data = FROM
@@ -150,17 +156,33 @@ async function main() {
     note: '手工精选（无 auto 字段）永不删；其余条目整段由 git.mxg.pub 的当前 success 覆盖（auto:true），源撤下即消失。',
     mirrors,
   };
-  const json = JSON.stringify(out, null, 2) + '\n';
+  const signed = await signMirrorsDoc(out, key);
+  const json = JSON.stringify(signed, null, 2) + '\n';
 
   const summary = `精选 ${curated.length} + 源 ${success.length} → 共 ${mirrors.length}（新增 ${added}，移除 ${dropped}）`;
   if (dry) { process.stdout.write(json); console.error('[dry] ' + summary); return; }
 
+  // 无变化判定：忽略 updated 与 sig，并要求旧签名确实能通过当前私钥对应公钥的校验；
+  // 签名本身是随机化的，不能按字节比较，否则会每天重写一次。
   const before = fs.existsSync(outPath) ? fs.readFileSync(outPath, 'utf8') : '';
-  const strip = s => s.replace(/"updated":\s*"[^"]*",?\s*/, '');
-  if (strip(before) === strip(json)) { console.log(`无变化（${mirrors.length} 个镜像），跳过写入`); return; }
+  let beforeDoc = null;
+  try { beforeDoc = JSON.parse(before); } catch { beforeDoc = null; }
+  const semantic = d => {
+    const c = Object.assign({}, d);
+    delete c.sig;
+    delete c.updated;
+    return MFL.canonicalizeJson(c);
+  };
+  let same = false;
+  if (beforeDoc && beforeDoc.sig && beforeDoc.sig.kid === MFL.LIST_SIGNING_KEY_ID &&
+      semantic(beforeDoc) === semantic(out)) {
+    const v = await MFL.verifyListSignature(beforeDoc, { jwk: publicJwk, kid: MFL.LIST_SIGNING_KEY_ID });
+    same = !!v.ok;
+  }
+  if (same) { console.log(`无变化（${mirrors.length} 个镜像），跳过写入`); return; }
 
   fs.writeFileSync(outPath, json, 'utf8');
-  console.log(`写出 ${path.relative(ROOT, outPath)}：${summary}`);
+  console.log(`写出 ${path.relative(ROOT, outPath)}：${summary}（已签名，kid ${signed.sig.kid}）`);
 }
 
 main().catch(e => { console.error('refresh 失败：', e.message); process.exit(1); });

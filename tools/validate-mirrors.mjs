@@ -9,6 +9,7 @@
  *   - 每条 base 能被 normalizeBase 规范化成 https 根地址
  *   - 每条 name 为非空字符串；auto 若出现必须是布尔（可缺省）
  *   - 同 host 不重复；updated 为合法的 YYYY-MM-DD
+ *   - 顶层必须有 sig 签名对象（alg / kid / value 形状；密码学验签见 sign-mirrors --verify）
  * 失败打印每一条具体原因并 exit 1；成功 exit 0。
  * 被 import 时只导出函数，不执行 CLI 逻辑。
  */
@@ -53,6 +54,16 @@ export function validateMirrors(doc) {
   }
   if (list.length < MIN_MIRRORS) errors.push(`mirrors 至少 ${MIN_MIRRORS} 条，实际 ${list.length} 条`);
   if (list.length > MAX_MIRRORS) errors.push(`mirrors 最多 ${MAX_MIRRORS} 条，实际 ${list.length} 条`);
+
+  // 签名形状（密码学验签由 tools/sign-mirrors.mjs --verify / verify-release 用内置公钥完成）
+  const sig = doc.sig;
+  if (!sig || typeof sig !== 'object' || Array.isArray(sig)) {
+    errors.push('顶层缺少 sig 签名对象（清单必须签名）');
+  } else {
+    if (sig.alg !== 'ECDSA-P256-SHA256') errors.push('sig.alg 必须为 ECDSA-P256-SHA256');
+    if (typeof sig.kid !== 'string' || !sig.kid.trim()) errors.push('sig.kid 必须是非空字符串');
+    if (typeof sig.value !== 'string' || !sig.value.trim()) errors.push('sig.value 必须是 base64 签名字符串');
+  }
 
   const seen = new Map();  // host -> 首次出现的下标
   for (let i = 0; i < list.length; i++) {

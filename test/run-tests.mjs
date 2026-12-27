@@ -798,6 +798,52 @@ ok('设置页包含更新卡片与按钮', (() => {
   return html.includes('id="checkUpdate"') && html.includes('id="updateNotes"') && /loadUpdateInfo\(/.test(js);
 })());
 
+/* ---------------------------- 11. 远程清单安全加固 ---------------------------- */
+
+group('11. 远程清单安全加固');
+eq('地址：合法 https 通过', MFL.parseRemoteListUrl('https://raw.githubusercontent.com/a/b.json'), 'https://raw.githubusercontent.com/a/b.json');
+eq('地址：http 拒绝', MFL.parseRemoteListUrl('http://example.com/a.json'), null);
+eq('地址：javascript: 拒绝', MFL.parseRemoteListUrl('javascript:alert(1)'), null);
+eq('地址：含用户名密码拒绝', MFL.parseRemoteListUrl('https://u:p@example.com/a.json'), null);
+eq('地址：无点主机拒绝', MFL.parseRemoteListUrl('https://localhost/a.json'), null);
+eq('地址：空白/空串拒绝', MFL.parseRemoteListUrl('   '), null);
+eq('mirrorKey 规范化 base', MFL.mirrorKey({ base: 'https://A.example.com/foo/bar?x=1' }), 'https://a.example.com');
+eq('uniqueMirrorId：不撞车保持原样', MFL.uniqueMirrorId([{ id: 'other' }], 'https://a-b.example'), 'a-b-example');
+eq('uniqueMirrorId：撞车追加 -2', MFL.uniqueMirrorId([{ id: 'a-b-com' }], 'https://a.b.com'), 'a-b-com-2');
+eq('uniqueMirrorId：连续撞车继续追加', MFL.uniqueMirrorId([{ id: 'a-b-com' }, { id: 'a-b-com-2' }], 'https://a.b.com'), 'a-b-com-3');
+eq('canonicalize：键排序与嵌套数组稳定', MFL.canonicalizeJson({ b: 1, a: { d: 2, c: [3, 1] } }), '{"a":{"c":[3,1],"d":2},"b":1}');
+eq('上限常量：输入条目上限 200', MFL.MAX_REMOTE_LIST_ITEMS, 200);
+const capMk = i => ({ id: 'cap' + i, name: 'cap' + i, base: 'https://cap' + i + '.example', source: 'remote', enabled: true, healthy: true });
+const capIn = ['https://new1.example', 'https://new2.example', 'https://new3.example'].map(b => ({ base: b }));
+const capRes = MFL.syncMirrors(Array.from({ length: 99 }, (_, i) => capMk(i)), capIn, { allowDelete: true, maxTotal: 100 }, 1000, {});
+eq('总量上限：已有 99 条时只新增 1 条', capRes.added, 1);
+eq('总量上限：总量不超过 100', capRes.list.length, 100);
+const capOver = MFL.syncMirrors(Array.from({ length: 101 }, (_, i) => capMk(i)), capIn, { allowDelete: true, maxTotal: 100 }, 1000, {});
+eq('总量上限：已经超限则不再新增', capOver.added, 0);
+const capNewId = capRes.list.find(m => m.base === 'https://new1.example');
+ok('新增远程镜像 id 经过唯一化', !!capNewId && capNewId.id === 'new1-example');
+
+// 生产公钥验签真实内置清单
+const prodList = JSON.parse(readFileSync(join(ROOT, 'data', 'builtin-mirrors.json'), 'utf8'));
+ok('内置清单带签名', !!(prodList.sig && prodList.sig.alg === MFL.LIST_SIGNING_ALG && prodList.sig.kid === MFL.LIST_SIGNING_KEY_ID));
+let vSig = await MFL.verifyListSignature(prodList);
+ok('内置清单用内置公钥验签通过', vSig.ok, JSON.stringify(vSig));
+const prodBad = JSON.parse(JSON.stringify(prodList));
+prodBad.mirrors[0].name = 'tampered';
+vSig = await MFL.verifyListSignature(prodBad);
+ok('内置清单被篡改后验签失败', !vSig.ok && vSig.reason === 'bad-signature', JSON.stringify(vSig));
+const prodUnsigned = JSON.parse(JSON.stringify(prodList));
+delete prodUnsigned.sig;
+vSig = await MFL.verifyListSignature(prodUnsigned);
+ok('未签名清单判为 unsigned', !vSig.ok && vSig.reason === 'unsigned', JSON.stringify(vSig));
+const bgSrc = readFileSync(join(ROOT, 'background.js'), 'utf8');
+ok('后台：直连候选先于镜像候选', bgSrc.includes("const candidates = [{ via: '直连', url: parsedUrl }];") &&
+  bgSrc.indexOf("const candidates = [{ via: '直连'") < bgSrc.indexOf('candidates.push({ via: m.name'));
+ok('后台：清单读取限额并验签', bgSrc.includes('readJsonLimited(res, LIST_MAX_BYTES)') && bgSrc.includes('verifyListSignature(data)'));
+ok('后台：空清单/超限清单被拒绝', bgSrc.includes("skipped: 'empty'") && bgSrc.includes("skipped: 'too-many'"));
+ok('后台：探测结果按 base 合并', bgSrc.includes('[MFL.mirrorKey(r.mirror), r]') && bgSrc.includes('base: MFL.mirrorKey(m), raw'));
+ok('后台：内容脚本消息白名单与来源校验', bgSrc.includes('CONTENT_SCRIPT_TYPES') && bgSrc.includes('fromContentScript'));
+
 /* -------------------------------- 汇总 -------------------------------- */
 
 console.log('\n' + '─'.repeat(52));

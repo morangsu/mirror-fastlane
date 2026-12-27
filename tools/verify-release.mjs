@@ -14,10 +14,14 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { inflateRawSync } from 'node:zlib';
 import { validateMirrorsFile } from './validate-mirrors.mjs';
 import { isSourceExcluded } from './pack.mjs';
+
+const require = createRequire(import.meta.url);
+const MFL = require('../lib/core.js');
 
 const HERE = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(HERE), '..');
@@ -185,6 +189,17 @@ check('清单 schema：data/builtin-mirrors.json', () => {
     detail: r.errors.length ? r.errors.join('；') : `${r.doc.mirrors.length} 条镜像，updated ${r.doc.updated}`,
   };
 });
+
+/* 清单签名：固定用扩展内置公钥验签，防止未签名/被篡改的清单进发布 */
+let mirrorDoc = null;
+try { mirrorDoc = JSON.parse(readFileSync(join(ROOT, 'data', 'builtin-mirrors.json'), 'utf8')); } catch { mirrorDoc = null; }
+const mirrorSig = mirrorDoc ? await MFL.verifyListSignature(mirrorDoc) : { ok: false, reason: 'unreadable' };
+check('清单签名：data/builtin-mirrors.json', () => ({
+  ok: mirrorSig.ok,
+  detail: mirrorSig.ok
+    ? `${mirrorDoc.sig.alg} / kid ${mirrorDoc.sig.kid} 验签通过`
+    : '验签失败（' + mirrorSig.reason + '）',
+}));
 
 if (!skipPackages) {
   const bi = loadJson('store/packages/build-info.json');
