@@ -5,12 +5,10 @@ import { fileURLToPath } from 'node:url';
 
 const coreMod = await import('../lib/core.js');
 await import('../lib/sha256.js');
-const ahMod = await import('../lib/auto-hash.js');
 const ghMod = await import('../lib/gh-hash.js');
 
 const MFL = coreMod.default || globalThis.MFL;
 const SHA256 = globalThis.SHA256;
-const AH = ahMod.default || globalThis.AH;
 const GHH = ghMod.default || globalThis.GHH;
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -170,48 +168,10 @@ eq('超时但已读够字节算部分成功',
 eq('部分成功不会被慢速阈值误杀',
   MFL.evaluateProbe({ status: 206, bytes: 150000, kbps: 5, partial: true }).ok, true);
 
-/* ------------------------------ 7. outbox ------------------------------ */
-
-group('7. outbox');
-const H = 'a'.repeat(64);
-const line1 = 'D:\\Downloads\\a.zip|' + H + '|ok|1000';
-const p1 = MFL.parseOutboxLine(line1);
-eq('路径解析', p1.path, 'D:\\Downloads\\a.zip');
-eq('文件名解析', p1.name, 'a.zip');
-eq('状态解析', p1.status, 'ok');
-eq('秒级时间戳自动换算成毫秒', p1.ts, 1000000);
-eq('毫秒时间戳原样保留', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000').ts, 1700000000000);
-eq('注释被忽略', MFL.parseOutboxLine('# hello'), null);
-eq('哈希非法被拒绝', MFL.parseOutboxLine('x|notahash|ok|1'), null);
-eq('字段不足被拒绝', MFL.parseOutboxLine('x|y'), null);
-
-// 第 5 段可信度：旧记录没有这一段时留空，新记录带标签
-eq('旧记录无可信度字段', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000').trust, '');
-eq('可信度 pass 被解析', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|pass').trust, 'pass');
-eq('可信度 pass-unverified 被解析',
-  MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|pass-unverified').trust, 'pass-unverified');
-eq('可信度 conflict 被解析', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|conflict').trust, 'conflict');
-eq('可信度 fail 被解析', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|fail').trust, 'fail');
-eq('乱写的可信度被丢弃', MFL.parseOutboxLine('x|' + 'a'.repeat(64) + '|ok|1700000000000|trusted').trust, '');
-
-const merged = MFL.mergeOutbox([
-  'D:\\d\\a.zip|' + 'b'.repeat(64) + '|ok|100',
-  'D:\\d\\a.zip|' + 'c'.repeat(64) + '|fail|200',
-  'D:\\d\\b.zip|' + 'd'.repeat(64) + '|ok|150',
-], 10);
-eq('同路径保留最新', merged.find(e => e.name === 'a.zip').ts, 200000);
-eq('不同文件分别保留', merged.length, 2);
-eq('按时间倒序', merged[0].ts, 200000);
-
-const trimmed = MFL.trimOutbox([
-  'D:\\d\\old.zip|' + H + '|ok|1',
-  'D:\\d\\new.zip|' + H + '|ok|' + Date.now(),
-], { max: 200, keepMs: 7 * 24 * 3600 * 1000 });
-eq('过期记录被清理', trimmed.length, 1);
-
 /* ------------------------------ 8. URL 解析 ------------------------------ */
 
 group('8. URL 解析');
+const H = 'a'.repeat(64);
 const rel = MFL.parseReleaseUrl('https://github.com/obsproject/obs-studio/releases/tag/33.0.1');
 eq('owner', rel.owner, 'obsproject');
 eq('repo', rel.repo, 'obs-studio');
@@ -454,74 +414,8 @@ if (existsSync(edgeDbg)) {
 
 /* ------------------------------ 11. 打包产物 ------------------------------ */
 
-group('11. 自动校验逻辑');
 const H1 = 'a'.repeat(64);
 const H2 = 'b'.repeat(64);
-const now = Date.now();
-
-eq('文件名规范化忽略大小写', AH.normName('  Foo.ZIP '), 'foo.zip');
-eq('从地址推文件名', AH.nameFromUrl('https://github.com/o/r/releases/download/v1/x.zip'), 'x.zip');
-eq('地址非法时返回空', AH.nameFromUrl('not a url'), '');
-
-const e1 = { name: 'x.zip', path: 'D:/a/x.zip', hash: H1, status: 'ok', ts: now - 1000 };
-const e2 = { name: 'y.zip', path: 'D:/a/y.zip', hash: H2, status: 'ok', ts: now };
-eq('条目键由路径与时间组成', AH.entryKey(e1), 'D:/a/x.zip|' + (now - 1000));
-
-const fresh = AH.freshEntries([AH.entryKey(e2)], [e1, e2]);
-eq('只返回新出现的条目', fresh.length, 1);
-eq('新条目就是 e1', fresh[0].path, 'D:/a/x.zip');
-eq('全部已见时返回空', AH.freshEntries([AH.entryKey(e1), AH.entryKey(e2)], [e1, e2]).length, 0);
-
-const ver = AH.verifiable([e1, { path: 'p', hash: null, status: 'ok', ts: now }, { path: 'q', hash: H1, status: 'fail', ts: now }]);
-eq('只保留成功且有哈希的条目', ver.length, 1);
-
-let intents = [];
-intents = AH.pushIntent(intents, { url: 'https://github.com/o/r/releases/download/v1/x.zip' }, now);
-eq('意图里自动补上文件名', intents[0].name, 'x.zip');
-eq('意图数量为 1', intents.length, 1);
-
-intents = AH.pushIntent(intents, { url: 'https://github.com/o/r/releases/download/v1/x.zip' }, now + 10);
-eq('同名再次点击不重复入队', intents.length, 1);
-eq('同一文件保留最新时间', intents[0].ts, now + 10);
-
-const m = AH.matchIntent(intents, 'X.ZIP', now + 20);
-ok('匹配忽略大小写', !!m && m.name === 'x.zip');
-eq('不相关文件不匹配', AH.matchIntent(intents, 'nope.zip', now + 20), null);
-eq('超过 24 小时的意图不参与', AH.matchIntent(intents, 'x.zip', now + 25 * 3600 * 1000), null);
-
-const many = [];
-for (let i = 0; i < 80; i++) many.push({ url: 'https://github.com/o/r/releases/download/v1/f' + i + '.zip', name: 'f' + i + '.zip', ts: now });
-eq('意图列表限长', AH.pushIntent(many, many[0], now).length, AH.MAX_INTENTS);
-
-let results = [];
-for (let i = 0; i < 25; i++) results = AH.pushResult(results, { name: 'f' + i, ok: true, ts: now + i });
-eq('结果只保留最近 20 条', results.length, AH.MAX_RESULTS);
-eq('结果按新到旧排列', results[0].name, 'f24');
-
-eq('成功+有哈希+有意图 → 校验', AH.decide(e1, intents, now + 20).action, 'verify');
-eq('下载失败 → 跳过', AH.decide({ name: 'x.zip', path: 'p', hash: H1, status: 'fail', ts: now }, intents, now).reason, 'download-failed');
-eq('无哈希 → 跳过', AH.decide({ name: 'x.zip', path: 'p', hash: '', status: 'ok', ts: now }, intents, now).reason, 'no-hash');
-eq('哈希格式不对 → 跳过', AH.decide({ name: 'x.zip', path: 'p', hash: 'xyz', status: 'ok', ts: now }, intents, now).reason, 'no-hash');
-eq('找不到对应下载意图 → 跳过', AH.decide(e1, [], now).reason, 'no-intent');
-
-/* outbox 回流：结论映射与看门狗 */
-eq('pass → 校验通过', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|ok|1700000000000|pass')).label, '校验通过');
-eq('pass-unverified → 未复核', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|ok|1700000000000|pass-unverified')).tone, 'warn');
-eq('fail 状态+fail 标记 → 哈希不符', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|fail|1700000000000|fail')).label, '哈希不符');
-eq('conflict 状态+conflict 标记 → 来源冲突', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip|' + H1 + '|conflict|1700000000000|conflict')).label, '哈希来源冲突');
-eq('下载失败（无哈希）→ 下载失败', AH.classifyResult(MFL.parseOutboxLine('D:/a/x.zip||fail|1700000000000')).label, '下载失败');
-eq('空条目 → 暂无结果', AH.classifyResult(null).label, '暂无结果');
-
-const task = { name: 'X.ZIP', at: now - 20 * 60 * 1000 };
-eq('超时且无结果 → 命中看门狗', AH.pendingTask(task, [], now).name, 'X.ZIP');
-eq('超时但已有对应结果 → 不报警', AH.pendingTask(task, [e1], now), null);
-eq('未超时 → 不报警', AH.pendingTask({ name: 'X.ZIP', at: now - 60 * 1000 }, [], now), null);
-eq('无 lastTask → 不报警', AH.pendingTask(null, [], now), null);
-const seen = AH.pushSeen([], [e1, e2]);
-eq('已见集合去重', seen.length, 2);
-let manySeen = [];
-for (let i = 0; i < 300; i++) manySeen = AH.pushSeen(manySeen, [{ path: 'p' + i, ts: now + i }]);
-eq('已见集合限长', manySeen.length, AH.MAX_SEEN_KEYS);
 
 /* 校验文件解析 */
 eq('单值边车文件', GHH.parseChecksumText(H1 + '\n', 'whatever.zip'), H1);
@@ -843,6 +737,45 @@ ok('后台：清单读取限额并验签', bgSrc.includes('readJsonLimited(res, 
 ok('后台：空清单/超限清单被拒绝', bgSrc.includes("skipped: 'empty'") && bgSrc.includes("skipped: 'too-many'"));
 ok('后台：探测结果按 base 合并', bgSrc.includes('[MFL.mirrorKey(r.mirror), r]') && bgSrc.includes('base: MFL.mirrorKey(m), raw'));
 ok('后台：内容脚本消息白名单与来源校验', bgSrc.includes('CONTENT_SCRIPT_TYPES') && bgSrc.includes('fromContentScript'));
+
+/* ---------------------------- 12. 性能与瘦身回归 ---------------------------- */
+
+group('12. 性能与瘦身回归');
+ok('旧 auto-hash 模块已移除且不再被 manifest 加载', !existsSync(join(ROOT, 'lib', 'auto-hash.js')) &&
+  !JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8')).background.scripts.includes('lib/auto-hash.js'));
+ok('core 不再导出旧 outbox 解析函数', typeof MFL.parseOutboxLine === 'undefined' &&
+  typeof MFL.mergeOutbox === 'undefined' && typeof MFL.trimOutbox === 'undefined');
+ok('配对：已有密钥不再重复 /pair，且同值不写 storage', bgSrc.includes('if ((await clientSecret()).trim()) return false;') &&
+  bgSrc.includes('if (secret !== (await clientSecret()))') && bgSrc.includes('K.pairAttempt'));
+ok('启动合并为单次调度（无并发 bootstrap(false)+bootstrap(true)）',
+  bgSrc.includes('function scheduleBootstrap(full)') && bgSrc.includes('scheduleBootstrap(false);') &&
+  !bgSrc.includes('bootstrap(false).catch'));
+ok('规则信息未变化时不写 storage', bgSrc.includes("get([K.ruleFingerprint, 'ruleInfo'])") &&
+  bgSrc.includes('if (!sameInfo)') && bgSrc.includes('const sameInfo'));
+ok('/result 请求有 8 秒超时；poll-outbox 不再顺带 syncAlarms',
+  bgSrc.includes("setTimeout(() => ctrl.abort(), 8000)") &&
+  /'poll-outbox': async \(\) => \{[\s\S]*?pollResults\(true\)/.test(bgSrc) &&
+  !/'poll-outbox': async \(\) => \{[\s\S]{0,200}syncAlarms\(\)/.test(bgSrc));
+ok('raw 探测按 64 KB 封顶读取', bgSrc.includes('RAW_PROBE_BYTES') && bgSrc.includes('res.body.getReader()'));
+ok('权限同步并行查询且仅在变化时 applyRules', bgSrc.includes('Promise.all(list.map(m => hasPermission(m.base)))') &&
+  bgSrc.includes('const changed = await refreshPermissions();'));
+ok('direct-status 默认走缓存（force 才强制）', bgSrc.includes('getDirectStatus(!!(msg && msg.force))'));
+ok('自检上限引用 MFL.MAX_MIRRORS_TOTAL 而非硬编码 60',
+  bgSrc.includes("MFL.MAX_MIRRORS_TOTAL") && !bgSrc.includes("上限 60"));
+const optSrc = readFileSync(join(ROOT, 'options', 'options.js'), 'utf8');
+ok('设置页权限诊断带缓存且并行查询、功能未开启不做诊断',
+  optSrc.includes('let permCache') && optSrc.includes('Promise.all(shardOrigins.map') &&
+  optSrc.includes('if (!rawOn && !hashOn)'));
+const contentSrc = readFileSync(join(ROOT, 'content', 'content.js'), 'utf8');
+ok('内容脚本观察器仅在启用时挂载并按新增节点过滤',
+  contentSrc.includes('function startObserver()') && contentSrc.includes('function stopObserver()') &&
+  contentSrc.includes('nodeHasLink(n)'));
+const deco = contentSrc.slice(contentSrc.indexOf('function decorate'), contentSrc.indexOf('function scan'));
+ok('内容脚本先校验 GitHub 链接再打标记',
+  deco.indexOf('test(NORM(a.href))') >= 0 && deco.indexOf('test(NORM(a.href))') < deco.indexOf('setAttribute(MARK_ATTR'));
+ok('校验页与弹窗复用 poll-outbox 返回的 hashState 并强制刷新直连状态',
+  readFileSync(join(ROOT, 'verify', 'verify.js'), 'utf8').includes('loadHistory(p && p.hashState)') &&
+  readFileSync(join(ROOT, 'popup', 'popup.js'), 'utf8').includes("type: 'direct-status', force: true"));
 
 /* -------------------------------- 汇总 -------------------------------- */
 

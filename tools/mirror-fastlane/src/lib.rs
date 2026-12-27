@@ -103,7 +103,8 @@ pub fn resolve_outbox_path(download_dir: &Path, explicit: Option<&Path>) -> Path
     download_dir.join(TASK_FOLDER).join("outbox.txt")
 }
 
-/// outbox 是 `|` 分隔的单行格式；清洗分隔符与换行，防止外部文件名注入伪造记录
+/// outbox 是 `|` 分隔的单行格式；清洗分隔符与换行，防止外部文件名注入伪造记录。
+/// 当前扩展已改为通过 `/result` HTTP 接口拉取结果；保留 outbox 写入以兼容旧版扩展与外部脚本。
 pub fn clean_outbox_field(s: &str) -> String {
     s.chars().map(|c| if c == '|' || c == '\r' || c == '\n' { '_' } else { c }).collect()
 }

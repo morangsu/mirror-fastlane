@@ -57,9 +57,9 @@
   function decorate(a, kind) {
     if (!a || a.getAttribute(MARK_ATTR)) return;
     if (!a.href) return;
-    a.setAttribute(MARK_ATTR, '1');
-    // 只标记真正指向 github 的链接，避免误伤；镜像化过的 href 先还原再判断
+    // 先判断是否真的是 GitHub 下载链接，再打标记：避免非 GitHub 链接被永久标记后不再处理
     if (!/^https:\/\/(github\.com|codeload\.github\.com)\//.test(NORM(a.href))) return;
+    a.setAttribute(MARK_ATTR, '1');
 
     const label = kind === 'archive' ? '镜像·源码' : '镜像';
     const tip = info.best
@@ -77,6 +77,49 @@
 
   function hasDownloads() {
     return !!document.querySelector(SEL_RELEASE) || (info.codeload && !!document.querySelector(SEL_ARCHIVE));
+  }
+
+  function linkSelector() {
+    return info.codeload ? SEL_RELEASE + ', ' + SEL_ARCHIVE : SEL_RELEASE;
+  }
+
+  function clearMarks() {
+    document.querySelectorAll('.mfl-badge').forEach(el => el.remove());
+    document.querySelectorAll('[' + MARK_ATTR + ']').forEach(el => el.removeAttribute(MARK_ATTR));
+  }
+
+  // 观察器只在启用且需要标记时挂载；命中新增节点里的下载链接才重扫，不再对每次 DOM 变动全页查询
+  let mo = null;
+  function stopObserver() {
+    if (mo) { mo.disconnect(); mo = null; }
+    if (scan._t) { clearTimeout(scan._t); scan._t = null; }
+  }
+  function nodeHasLink(node) {
+    if (!node || node.nodeType !== 1) return false;
+    const sel = linkSelector();
+    try {
+      if (node.matches && node.matches(sel)) return true;
+      if (node.querySelector && node.querySelector(sel)) return true;
+    } catch { /* 非标准节点忽略 */ }
+    return false;
+  }
+  function startObserver() {
+    if (mo || !info.active || !info.markLinks) return;
+    mo = new MutationObserver(muts => {
+      if (!started || !info.active || !info.markLinks) return;
+      let hit = false;
+      for (const m of muts) {
+        if (m.type !== 'childList' || !m.addedNodes || !m.addedNodes.length) continue;
+        for (const n of m.addedNodes) {
+          if (nodeHasLink(n)) { hit = true; break; }
+        }
+        if (hit) break;
+      }
+      if (!hit) return;
+      if (scan._t) clearTimeout(scan._t);
+      scan._t = setTimeout(scan, 180);
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
   }
 
   /* ------------------------------- 点击提示 ------------------------------- */
@@ -175,11 +218,13 @@
     }
     started = true;
 
-    // 停用或关掉"标记链接"时，把之前插的徽章收回去
+    // 停用或关掉"标记链接"时，把之前插的徽章收回去并停掉观察器
     if (!info.active || !info.markLinks) {
-      document.querySelectorAll('.mfl-badge').forEach(el => el.remove());
-      document.querySelectorAll('[' + MARK_ATTR + ']').forEach(el => el.removeAttribute(MARK_ATTR));
+      stopObserver();
+      clearMarks();
       if (!info.active) { D.log('content', '扩展未生效，不标记', info); return; }
+    } else {
+      startObserver();
     }
 
     scan();
@@ -201,20 +246,20 @@
         if (area !== 'local' || !changes) return;
         if (!changes.settings && !changes.clientSecret && !changes.directHost) return;
         D.log('content', '检测到设置变更，重新读取状态');
-        refreshInfo(2000).then(() => { if (info.active && info.markLinks) scan(); });
+        refreshInfo(2000).then(() => {
+          if (info.active && info.markLinks) {
+            startObserver();
+            scan();
+          } else {
+            stopObserver();
+            clearMarks();
+          }
+        });
       });
     } catch { /* 个别浏览器不给内容脚本 storage，忽略；点击时还有一次兜底 */ }
   }
 
-  const mo = new MutationObserver(() => {
-    if (!started) return;
-    if (scan._t) clearTimeout(scan._t);
-    scan._t = setTimeout(scan, 180);
-  });
-
-  load().then(() => {
-    mo.observe(document.documentElement, { childList: true, subtree: true });
-  });
+  load();
 
   document.addEventListener('turbo:load', load);
   document.addEventListener('pjax:end', load);

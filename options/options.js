@@ -415,6 +415,7 @@ async function requestOrigin(base) {
   let ok = false;
   try { ok = await ext.permissions.request({ origins: [pattern] }); }
   catch (e) { dbg('perm', '镜像域名授权异常', String(e && e.message ? e.message : e)); }
+  invalidatePermCache();
   dbg('perm', '镜像域名授权', { pattern, granted: ok });
   return ok;
 }
@@ -431,6 +432,7 @@ async function ensureApiPermission() {
   } catch (e) {
     dbg('perm', 'api.github.com 授权异常', String(e && e.message ? e.message : e));
   }
+  invalidatePermCache();
   dbg('perm', 'api.github.com 权限', { granted: result, origins });
   return result;
 }
@@ -442,7 +444,7 @@ async function toggleHashFlag(flag, el) {
   // 先 await 读一次 state 手势就丢了 —— 表现就是弹窗不出现、开关自己弹回去。
   if (el.checked && !(await ensureApiPermission())) {
     el.checked = false;
-    showPermHelp('', 'api');
+    showPermHelp('', 'api', true);
     return toast('未获得 api.github.com 授权，取不到期望哈希');
   }
 
@@ -476,13 +478,14 @@ async function updateHashStatus() {
   if (!state || !$('hashStatusHint')) return;
   const s = state.settings || {};
   const h = s.hash || {};
-  let permitted = false;
-  try { permitted = await ext.permissions.contains({ origins: ['https://api.github.com/*'] }); } catch {}
+  const perm = await permDiagnostics();   // 5 秒缓存，避免每次 render 都打一轮权限查询
+  const permitted = !!perm.api;
   let secret = '';
   let direct = null;
   try {
     secret = String((await ext.storage.local.get('clientSecret')).clientSecret || '');
-    direct = await ext.runtime.sendMessage({ type: 'direct-status' });
+    // 未同时开启校验+直连时不必每次渲染都问本机服务；即使问了，后台默认走 10 秒缓存
+    if (h.enabled && h.auto) direct = await ext.runtime.sendMessage({ type: 'direct-status' });
   } catch {}
   const el = $('clientSecret');
   if (el && document.activeElement !== el && el.value !== secret) el.value = secret;
@@ -508,7 +511,6 @@ $('saveClientSecret').addEventListener('click', async () => {
   const r = await send('set-client-secret', { secret });
   if (r && r.ok === false) return toast('密钥长度至少 16 位');
   await refresh();
-  await updateHashStatus();
   loadServiceConfig();
   toast(r && r.ready ? '密钥已保存，本机服务已就绪' : '密钥已保存，但本机服务未就绪（检查安装与 Gopeed 配置）');
 });
@@ -520,7 +522,6 @@ $('autoSecret').addEventListener('click', async () => {
     return;
   }
   await refresh();
-  await updateHashStatus();
   loadServiceConfig();
   toast(r.ready ? '已自动获取本机服务密钥' : '已自动获取密钥，但本机服务尚未就绪（检查 Gopeed 配置）');
 });
@@ -763,15 +764,14 @@ $('enableAutoHash').addEventListener('click', async () => {
   dbg('ui', '点击 → 一键开启自动校验');
   // permissions.request 必须在用户手势的调用栈里发起，所以先申请再保存
   if (!(await ensureApiPermission())) {
-    showPermHelp('', 'api');
+    showPermHelp('', 'api', true);
     return toast('未获得 api.github.com 授权，取不到期望哈希');
   }
   const token = $('token').value.trim();
   const patch = { hash: { enabled: true, auto: true } };
   if (token) patch.token = token;
   await send('save-settings', { patch });
-  render();
-  await updateHashStatus();
+  render();   // render() 内部已带 updateHashStatus()
   toast('自动校验已开启，可以点下载链接测试了');
 });
 
@@ -808,7 +808,7 @@ function rawShardOrigins() {
   const shards = (ri && ri.raw) || [];
   const fromRules = shards.map(x => x.host && 'https://' + x.host + '/*').filter(Boolean);
   if (fromRules.length) return fromRules;
-  return (state.mirrors || []).filter(m => m.enabled && m.healthy)
+  return ((state && state.mirrors) || []).filter(m => m.enabled && m.healthy)
     .sort((a, b) => (b.score || 0) - (a.score || 0))
     .slice(0, MFL.RAW_REGEXES.length)
     .map(m => MFL.originPattern(m.base)).filter(Boolean);
@@ -847,6 +847,7 @@ async function requestRawBundle(originsOnly) {
     try { wrOk = await ext.permissions.request({ permissions: ['webRequest'] }); }
     catch (e) { dbg('perm', 'webRequest 授权异常', String(e && e.message ? e.message : e)); }
   }
+  invalidatePermCache();
   dbg('perm', 'raw 域名/统计授权', { ok, origins, wrOk });
   return { ok, origins, wrOk };
 }
@@ -859,7 +860,7 @@ async function handleRawToggle(el) {
       el.checked = false;
       $('rawEnabled').checked = false;
       $('rawEnabled2').checked = false;
-      showPermHelp('', 'raw');
+      showPermHelp('', 'raw', true);
       return toast('未获得 raw 相关授权，raw 加速没有开启');
     }
     if (!r.wrOk) {
@@ -891,28 +892,43 @@ function permHelpTarget() {
   return /Edg\//i.test(ua) ? 'edge://extensions' : 'chrome://extensions';
 }
 
-/** 按浏览器真实状态指出到底缺哪一项，避免「已授权站点访问却只看到一句笼统提示」 */
-async function permDiagnostics() {
-  const d = { raw: false, api: false, webRequest: false, shardMissing: [] };
-  try { d.raw = await ext.permissions.contains({ origins: ['https://raw.githubusercontent.com/*'] }); } catch {}
-  try { d.api = await ext.permissions.contains({ origins: ['https://api.github.com/*'] }); } catch {}
-  try { d.webRequest = await ext.permissions.contains({ permissions: ['webRequest'] }); } catch {}
-  // 分片域名也要核对：raw 主机已授权但某个分片被拒时，requestRawBundle 整体返回 false，
-  // 只提示「缺 webRequest」会把用户带偏
-  const shardMissing = [];
-  for (const origin of rawShardOrigins()) {
-    try {
-      if (!await ext.permissions.contains({ origins: [origin] })) {
-        shardMissing.push(origin.replace(/^https:\/\/|\/\*$/g, ''));
-      }
-    } catch { /* ignore */ }
-  }
-  d.shardMissing = Array.from(new Set(shardMissing));
-  return d;
+/** 按浏览器真实状态指出到底缺哪一项，避免「已授权站点访问却只看到一句笼统提示」
+ *  结果缓存 5 秒：render 很频繁，但权限只会在用户点击授权或浏览器设置里变化 */
+let permCache = { at: 0, d: null };
+let permCacheBusy = null;
+function invalidatePermCache() { permCache = { at: 0, d: null }; }
+
+async function permDiagnostics(force) {
+  if (!force && permCache.d && Date.now() - permCache.at < 5000) return permCache.d;
+  if (permCacheBusy && !force) return permCacheBusy;
+  const task = (async () => {
+    const shardOrigins = rawShardOrigins();
+    const has = q => ext.permissions.contains(q).catch(() => false);
+    // 全部并行查询，别顺序等 8 次权限 IPC
+    const [raw, api, webRequest, shardOks] = await Promise.all([
+      has({ origins: ['https://raw.githubusercontent.com/*'] }),
+      has({ origins: ['https://api.github.com/*'] }),
+      has({ permissions: ['webRequest'] }),
+      Promise.all(shardOrigins.map(o => has({ origins: [o] }))),
+    ]);
+    const shardMissing = [];
+    shardOrigins.forEach((origin, i) => {
+      if (!shardOks[i]) shardMissing.push(origin.replace(/^https:\/\/|\/\*$/g, ''));
+    });
+    const d = {
+      raw: !!raw, api: !!api, webRequest: !!webRequest,
+      shardMissing: Array.from(new Set(shardMissing)),
+    };
+    permCache = { at: Date.now(), d };
+    return d;
+  })();
+  permCacheBusy = task;
+  try { return await task; } finally { if (permCacheBusy === task) permCacheBusy = null; }
 }
 
-async function showPermHelp(extra, need) {
-  const d = await permDiagnostics();
+async function showPermHelp(extra, need, forceOrData) {
+  const d = (forceOrData && typeof forceOrData === 'object')
+    ? forceOrData : await permDiagnostics(forceOrData === true);
   const ff = isFirefoxBrowser();
   const missing = [];
   if (need === 'raw' && !d.raw) missing.push('raw.githubusercontent.com');
@@ -961,11 +977,15 @@ $('permHelpCopy').addEventListener('click', async () => {
 async function checkPermsOnRender() {
   if (!state) return;
   const s = state.settings || {};
+  const rawOn = !!(s.raw && s.raw.enabled);
+  const hashOn = !!(s.hash && s.hash.enabled);
+  // 两个功能都没开时无需做任何权限诊断（绝大多数用户）
+  if (!rawOn && !hashOn) { hidePermHelp(); return; }
   const d = await permDiagnostics();
   let need = '';
-  if (s.raw && s.raw.enabled && !d.raw) need = 'raw';
-  else if (s.hash && s.hash.enabled && !d.api) need = 'api';
-  if (need) showPermHelp('', need); else hidePermHelp();
+  if (rawOn && !d.raw) need = 'raw';
+  else if (hashOn && !d.api) need = 'api';
+  if (need) await showPermHelp('', need, d); else hidePermHelp();
 }
 
 /* --------------------------------- 一键自检 --------------------------------- */
@@ -1241,7 +1261,7 @@ if (typeof DBG !== 'undefined' && DBG.enabled) {
   });
   $('dbgTestTask').addEventListener('click', async () => {
     dbg('ui', '点击 → 测试本机服务直连');
-    const st = await send('direct-status');
+    const st = await send('direct-status', { force: true });
     const poll = await send('poll-outbox');
     const why = st && st.ready
       ? '本机服务已就绪（结果拉取：' + (poll && poll.ok ? '成功' : ((poll && poll.reason) || '失败')) + '）'
@@ -1267,6 +1287,12 @@ if (typeof DBG !== 'undefined' && DBG.enabled) {
   renderDebug();
   setInterval(() => { if (!document.hidden) renderDebug(); }, 4000);
 }
+
+// 浏览器权限变化（其它页面授权/撤销）时清掉诊断缓存
+try {
+  if (ext.permissions && ext.permissions.onAdded) ext.permissions.onAdded.addListener(invalidatePermCache);
+  if (ext.permissions && ext.permissions.onRemoved) ext.permissions.onRemoved.addListener(invalidatePermCache);
+} catch { /* ignore */ }
 
 applyI18n();
 refresh().then(async () => {

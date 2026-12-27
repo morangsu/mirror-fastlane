@@ -230,8 +230,8 @@ function renderResults(list) {
   }
 }
 
-async function loadHistory() {
-  const st = await send('hash-state');
+async function loadHistory(preloaded) {
+  const st = preloaded || await send('hash-state');
   const rows = Array.isArray(st && st.recent) ? st.recent : [];
   renderResults(rows.map(r => Object.assign({}, r, {
     path: r.path || r.name || '', name: r.name || '',
@@ -291,9 +291,9 @@ $('resultBody').addEventListener('click', ev => {
   dbg('ui', '校验页已打开');
   const tick = async () => {
     // 主动催一次结果回流，打开页面就能看到，不用等后台 1 分钟闹钟
-    await send('poll-outbox');
+    const p = await send('poll-outbox');
     await refreshState();
-    await loadHistory();
+    await loadHistory(p && p.hashState);
   };
   await tick();
   let busy = false;

@@ -2,7 +2,7 @@
 'use strict';
 
 if (typeof importScripts === 'function' && typeof MFL === 'undefined') {
-  importScripts('lib/core.js', 'lib/gh-hash.js', 'lib/auto-hash.js', 'lib/debug-log.js');
+  importScripts('lib/core.js', 'lib/gh-hash.js', 'lib/debug-log.js');
 }
 
 const ext = (typeof browser !== 'undefined' && browser.runtime) ? browser : chrome;
@@ -18,13 +18,11 @@ const K = {
   listAttempt: 'listAttempt',
   listMissing: 'listMissing',
   intents: 'dlIntents',
-  hashSeen: 'hashSeen',
-  hashResults: 'hashResults',
-  hashStatus: 'hashStatus',
   outboxRows: 'outboxRows',     // 最近校验结果快照（供 popup 使用）
   outboxReady: 'outboxReady',   // 是否已与本机调度器接通
   resultSince: 'resultSince',   // 已消费的本机结果时间戳
   verifyStatus: 'verifyStatus', // 最近一条校验结论
+  pairAttempt: 'pairAttempt',   // 上次自动配对尝试时间（跨 SW 唤醒节流）
   ruleFingerprint: 'ruleFingerprint',
   rawSample: 'rawSample',       // 最近 N 条「看得到结果」的 raw 请求
   rawPending: 'rawPending',     // 已发起、还没结算的 raw 请求（跨 SW 唤醒保留）
@@ -38,6 +36,8 @@ const K = {
 const PROBE_TIMEOUT_MS = 12000;
 const PROBE_RAW_TIMEOUT_MS = 6000;   // raw 是小文件，6 秒足够；超时只影响这一个分片
 const PROBE_BYTES = 65536;           // 64 KB/镜像：一轮全量约 1.1 MB，比原来的 4.3 MB 省 4 倍
+const RAW_PROBE_BYTES = 65536;       // raw 探测同样按 64 KB 封顶，防异常大响应
+const INTENTS_MAX = 60;              // 下载意图最多保留 60 条
 // 同时探测几个镜像：3 → 6。17 条全量从 ~6 轮降到 ~3 轮；峰值带宽 6×64 KB=384 KB，
 // 仍低于旧版 3×256 KB=768 KB，对镜像的压力反而更小。慢镜像/坏镜像不再逐个排队拖时间。
 const PROBE_CONCURRENCY = 6;
@@ -209,7 +209,7 @@ async function doApplyRules(force) {
 
   try {
     // SW 每次唤醒都会跑到这里。规则没变就别再「全删全加」一次 DNR（还会写 storage）。
-    const cache = await ext.storage.local.get(K.ruleFingerprint);
+    const cache = await ext.storage.local.get([K.ruleFingerprint, 'ruleInfo']);
     let unchanged = !force && cache[K.ruleFingerprint] === fp;
     if (unchanged) {
       // 指纹只证明「我们要的规则没变」，不能证明「浏览器里还留着这些规则」：
@@ -241,20 +241,30 @@ async function doApplyRules(force) {
       count: want.length, active, split: !!best.split, unchanged,
       best: primary && primary.base, archive: archive && archive.base,
     });
-    await ext.storage.local.set({
-      ruleInfo: {
-        count: want.length,
-        active,
-        best: want.length ? primary : null,
-        archive: want.length ? archive : null,
-        raw: want.length ? rawShards : [],
-        split: !!best.split,
-        error: '',
-        unchanged: !!unchanged,
-        updatedAt: Date.now(),
-      },
-    });
-    return { count: want.length, active, best: primary, archive, unchanged: !!unchanged };
+    const nextInfo = {
+      count: want.length,
+      active,
+      best: want.length ? primary : null,
+      archive: want.length ? archive : null,
+      raw: want.length ? rawShards : [],
+      split: !!best.split,
+      error: '',
+      unchanged: !!unchanged,
+    };
+    // 规则状态没变就不写 storage：SW 每次唤醒都会走到这里，避免无意义写入与页面抖动
+    const prevInfo = cache.ruleInfo;
+    const sameInfo = !!(prevInfo && prevInfo.error === '' &&
+      prevInfo.count === nextInfo.count &&
+      prevInfo.active === nextInfo.active &&
+      prevInfo.unchanged === nextInfo.unchanged &&
+      !!prevInfo.split === nextInfo.split &&
+      JSON.stringify(prevInfo.best || null) === JSON.stringify(nextInfo.best) &&
+      JSON.stringify(prevInfo.archive || null) === JSON.stringify(nextInfo.archive) &&
+      JSON.stringify(prevInfo.raw || []) === JSON.stringify(nextInfo.raw));
+    if (!sameInfo) {
+      await ext.storage.local.set({ ruleInfo: Object.assign({ updatedAt: Date.now() }, nextInfo) });
+    }
+    return { count: want.length, active, best: primary, archive, unchanged };
   } catch (e) {
     // 以前 updateDynamicRules 一抛错，徽章与 ruleInfo 都不更新，界面还停在「生效中」，
     // 实际规则是 0 条。现在明确写 error，设置页会显示红字。
@@ -271,7 +281,11 @@ async function doApplyRules(force) {
   }
 }
 
+let lastBadge = '';
 function setBadge(text, color) {
+  const key = (text || '') + '|' + (color || '');
+  if (key === lastBadge) return;
+  lastBadge = key;
   try {
     ext.action.setBadgeText({ text: text || '' });
     if (color) ext.action.setBadgeBackgroundColor({ color });
@@ -380,10 +394,31 @@ async function probeRawOne(mirror) {
   const t0 = performance.now();
   try {
     const res = await fetch(url, { signal: ctrl.signal, cache: 'no-store', redirect: 'follow', credentials: 'omit' });
-    if (res.status !== 200) return { error: true, reason: 'http-' + res.status };
-    const buf = await res.arrayBuffer();
-    if (buf.byteLength < 200) return { error: true, reason: 'empty' };   // 挡住 HTML 错误页
-    return { ttfb: Math.round(performance.now() - t0), bytes: buf.byteLength };
+    if (res.status !== 200) {
+      try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* ignore */ }
+      return { error: true, reason: 'http-' + res.status };
+    }
+    // 同样按 64 KB 封顶读取：正常探测文件约 2 KB，恶意/异常镜像不能靠大响应拖垮 SW
+    let bytes = 0;
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          bytes += value.byteLength;
+          if (bytes >= RAW_PROBE_BYTES) { try { await reader.cancel(); } catch { /* ignore */ } break; }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      bytes = Math.min(buf.byteLength, RAW_PROBE_BYTES);
+    }
+    if (bytes < 200) return { error: true, reason: 'empty' };   // 挡住 HTML 错误页
+    return { ttfb: Math.round(performance.now() - t0), bytes };
   } catch (e) {
     return { error: true, reason: (e && e.name === 'AbortError') ? 'timeout' : 'fetch-failed' };
   } finally {
@@ -468,11 +503,9 @@ async function probeAll(reason, onlyIds, onlyBases) {
 /** 只重测 raw 分片（2 KB 小文件，比整轮 release 探测便宜两个数量级） */
 async function probeRawAll(reason) {
   const mirrors = await getMirrors();
-  const candidates = MFL.pickRawMirrors(mirrors, 12).filter(m => m.enabled && m.healthy);
-  const allowed = [];
-  for (const m of candidates) {
-    if (await hasPermission(m.base)) allowed.push(m);
-  }
+  const candidates = MFL.pickRawMirrors(mirrors, 12);   // 已过滤 enabled && healthy
+  const allowed = (await Promise.all(candidates.map(async m => (await hasPermission(m.base)) ? m : null)))
+    .filter(Boolean);
   // raw 探测也是 2 KB 小文件，限制同样的并发，别一次打 12 个
   const results = [];
   for (let i = 0; i < allowed.length; i += PROBE_CONCURRENCY) {
@@ -493,10 +526,8 @@ async function probeRawAll(reason) {
 
 /** 从远程 JSON 里取镜像数组；形状不认识就返回 null（绝不悄悄折成空数组） */
 function pickIncoming(data) {
-  if (Array.isArray(data)) return data;
-  if (!data || typeof data !== 'object') return null;
-  if (Array.isArray(data.mirrors)) return data.mirrors;
-  return null;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  return Array.isArray(data.mirrors) ? data.mirrors : null;
 }
 
 /** 读取 JSON 响应体，硬上限 maxBytes；超限 / 非 JSON 抛带 code 的错误 */
@@ -559,11 +590,11 @@ async function fetchRemoteList() {
 
   const mirrors = await getMirrors();
   const candidates = [{ via: '直连', url: parsedUrl }];
-  let u = null;
-  try { u = new URL(parsedUrl); } catch { u = null; }
+  const hostMatch = /^https:\/\/([^/]+)/i.exec(parsedUrl);
+  const listHost = hostMatch ? hostMatch[1].toLowerCase() : '';
   // 只有默认 raw.githubusercontent.com 地址才适合拼「镜像前缀」与 github.com 页面直链兜底；
   // 自定义其它 https 地址只直连，避免把任意 URL 拼到镜像后面。
-  if (u && u.hostname.toLowerCase() === 'raw.githubusercontent.com') {
+  if (listHost === 'raw.githubusercontent.com') {
     mirrors.filter(m => m.enabled && m.permitted)
       .sort((a, b) => (b.score || 0) - (a.score || 0))
       .slice(0, LIST_MAX_MIRROR_CANDIDATES)
@@ -703,31 +734,35 @@ async function applyRemoteList(data) {
 /* ------------------------------- 权限同步 ------------------------------- */
 
 async function refreshPermissions() {
-  return mutateMirrors(async list => {
-    let changed = false;
-    for (const m of list) {
-      const ok = await hasPermission(m.base);
-      if (m.permitted !== ok) { m.permitted = ok; changed = true; }
-    }
-    return changed ? list : undefined;
+  let changed = false;
+  await mutateMirrors(async list => {
+    const perms = await Promise.all(list.map(m => hasPermission(m.base)));
+    let diff = false;
+    list.forEach((m, i) => {
+      if (m.permitted !== perms[i]) { m.permitted = perms[i]; diff = true; }
+    });
+    changed = diff;
+    return diff ? list : undefined;
   });
+  return changed;
 }
 
 /* ------------------------------ 校验任务文件 ------------------------------ */
 
 const TASK_MAX_AGE_MS = 24 * 3600 * 1000;
+const normName = s => String(s == null ? '' : s).trim().toLowerCase();
 
 /** 记录用户点击过的下载地址，供核对与展示 */
 async function recordIntent(url, name) {
   const o = await ext.storage.local.get(K.intents);
   const now = Date.now();
-  const want = AH.normName(name || AH.nameFromUrl(url));
+  const want = normName(name || MFL.fileNameFromUrl(url));
   const list = (o[K.intents] || [])
     .filter(it => it && it.url && now - (it.ts || 0) < TASK_MAX_AGE_MS)
-    .filter(it => AH.normName(it.name || AH.nameFromUrl(it.url)) !== want);
-  list.push({ url, name: name || AH.nameFromUrl(url), ts: now });
+    .filter(it => normName(it.name || MFL.fileNameFromUrl(it.url)) !== want);
+  list.push({ url, name: name || MFL.fileNameFromUrl(url), ts: now });
   list.sort((a, b) => (b.ts || 0) - (a.ts || 0));
-  const next = list.slice(0, AH.MAX_INTENTS);
+  const next = list.slice(0, INTENTS_MAX);
   await ext.storage.local.set({ [K.intents]: next });
   return next;
 }
@@ -756,13 +791,22 @@ async function directHeaders() {
 // 这样 exe 装好后扩展会自动连上，用户不必手动复制粘贴密钥。
 let pairBusy = null;
 let pairAttemptAt = 0;
-async function pairWithService(force) {
-  const now = Date.now();
-  if (!force && now - pairAttemptAt < 60000) return false;
+function pairWithService(force) {
   if (pairBusy) return pairBusy;
-  pairAttemptAt = now;
   pairBusy = (async () => {
     try {
+      const now = Date.now();
+      if (!force) {
+        // 已有密钥就不再每次 SW 唤醒都去 /pair；密码失效时 getDirectStatus 401 会走 force 重配
+        if ((await clientSecret()).trim()) return false;
+        if (now - pairAttemptAt < 60000) return false;
+        const o = await ext.storage.local.get(K.pairAttempt);
+        if (o[K.pairAttempt] && now - o[K.pairAttempt] < 60000) return false;
+        pairAttemptAt = now;
+        await ext.storage.local.set({ [K.pairAttempt]: now });
+      } else {
+        pairAttemptAt = now;
+      }
       const base = await directHost();
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), 2500);
@@ -783,7 +827,9 @@ async function pairWithService(force) {
       const j = await r.json();
       const secret = String((j && j.secret) || '').trim();
       if (!j || !j.ok || secret.length < 16) return false;
-      await ext.storage.local.set({ clientSecret: secret });
+      if (secret !== (await clientSecret())) {
+        await ext.storage.local.set({ clientSecret: secret });
+      }
       directStatusCache = { at: 0, status: null };
       return true;
     } catch {
@@ -813,7 +859,7 @@ async function getDirectStatus(force) {
   try {
     if (!(await clientSecret())) await pairWithService(false);
     let r = await fetchStatusOnce();
-    if (r.status === 401 && await pairWithService(false)) {
+    if (r.status === 401 && await pairWithService(true)) {
       r = await fetchStatusOnce();
     }
     if (r.status === 401) {
@@ -1029,7 +1075,6 @@ async function getHashStatus() {
     outboxReady: !!o[K.outboxReady],
     verifyStatus: o[K.verifyStatus] || null,
     recent: rows.slice(0, 5),
-    pending: null,
   };
 }
 
@@ -1074,11 +1119,19 @@ async function pollResults(force) {
     if (!st || st.ready !== true) return { ok: false, reason: 'not-ready' };
     const o = await ext.storage.local.get(K.resultSince);
     const since = Number(o[K.resultSince]) || 0;
-    const r = await fetch((await directHost()) + '/result?since=' + since, {
-      cache: 'no-store', credentials: 'omit', headers: await directHeaders(),
-    });
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const list = await r.json();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    let r;
+    let list;
+    try {
+      r = await fetch((await directHost()) + '/result?since=' + since, {
+        cache: 'no-store', credentials: 'omit', headers: await directHeaders(), signal: ctrl.signal,
+      });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      list = await r.json();
+    } finally {
+      clearTimeout(timer);
+    }
     if (!Array.isArray(list) || !list.length) {
       if (!o[K.resultSince]) await ext.storage.local.set({ [K.outboxReady]: true, [K.resultSince]: Date.now() });
       return { ok: true, entries: 0, fresh: 0 };
@@ -1171,7 +1224,7 @@ async function createVerifyTask(rawUrl, name) {
     return { ok: false, fallback: true, reason: 'local-service-not-ready' };
   }
 
-  const finalName = name || AH.nameFromUrl(url);
+  const finalName = name || MFL.fileNameFromUrl(url);
   if (!finalName) { DBG.log('intent', '跳过：拿不到文件名'); return { ok: false, reason: 'no-name' }; }
 
   await recordIntent(url, finalName);
@@ -1248,42 +1301,55 @@ async function createVerifyTask(rawUrl, name) {
 /* --------------------------------- 定时器 -------------------------------- */
 
 async function syncAlarms() {
-  const settings = await getSettings();
+  // 时钟/闹钟/密钥并行读取：SW 每次唤醒都会走这里，少几次串行存储往返
+  const [settings, curProbe, tick, curList, curResult, secretObj] = await Promise.all([
+    getSettings(),
+    ext.alarms.get(ALARM_PROBE),
+    ext.alarms.get(ALARM_TICK),
+    ext.alarms.get(ALARM_LIST),
+    ext.alarms.get(ALARM_RESULT),
+    ext.storage.local.get('clientSecret'),
+  ]);
   const wantProbe = (settings.probeMode === 'interval' && settings.enabled)
     ? Math.max(15, Math.min(1440, settings.probeIntervalMin || 60))
     : 0;
+  const wantTick = !!(settings.enabled && settings.activeWindow && settings.activeWindow.enabled);
+  const wantList = !!(settings.remoteList && settings.remoteList.enabled);
+  const wantResult = !!(settings.hash && settings.hash.enabled && settings.hash.auto) &&
+    !!String(secretObj.clientSecret || '').trim();
+  const ops = [];
 
   // 只在"缺失或周期变了"时重建：Service Worker 每次唤醒都会走一遍 bootstrap，
   // 无条件 create 会把定时器一直往后推，间隔探测可能永远等不到。
-  const cur = await ext.alarms.get(ALARM_PROBE);
   if (!wantProbe) {
-    if (cur) await ext.alarms.clear(ALARM_PROBE);
-  } else if (!cur || cur.periodInMinutes !== wantProbe) {
-    await ext.alarms.create(ALARM_PROBE, { periodInMinutes: wantProbe });
+    if (curProbe) ops.push(ext.alarms.clear(ALARM_PROBE));
+  } else if (!curProbe || curProbe.periodInMinutes !== wantProbe) {
+    ops.push(ext.alarms.create(ALARM_PROBE, { periodInMinutes: wantProbe }));
   }
 
   // 5 分钟 tick 只用于「生效时段边界校正」。默认配置（时段关闭）下它是纯空转：
   // 每天 288 次唤醒 SW 只为跑一遍规则重建。没开时段就别创建。
-  const wantTick = !!(settings.enabled && settings.activeWindow && settings.activeWindow.enabled);
-  const tick = await ext.alarms.get(ALARM_TICK);
   if (!wantTick) {
-    if (tick) await ext.alarms.clear(ALARM_TICK);
+    if (tick) ops.push(ext.alarms.clear(ALARM_TICK));
   } else if (!tick) {
-    await ext.alarms.create(ALARM_TICK, { periodInMinutes: 5 });
+    ops.push(ext.alarms.create(ALARM_TICK, { periodInMinutes: 5 }));
   }
 
   // 远程清单：开启就排期（地址留空会回落到默认地址），每 12 小时探一次；真正的刷新由 24h 闸门决定
-  const wantList = !!(settings.remoteList && settings.remoteList.enabled);
-  const curList = await ext.alarms.get(ALARM_LIST);
   if (!wantList) {
-    if (curList) await ext.alarms.clear(ALARM_LIST);
+    if (curList) ops.push(ext.alarms.clear(ALARM_LIST));
   } else if (!curList || curList.periodInMinutes !== 720) {
-    await ext.alarms.create(ALARM_LIST, { periodInMinutes: 720 });
+    ops.push(ext.alarms.create(ALARM_LIST, { periodInMinutes: 720 }));
   }
 
   // 本机结果轮询按本地配置排期，不按此刻服务状态开关：
   // 服务重启或短暂超时后，闹钟仍在，下一分钟自动恢复拉取
-  await syncAlarmResult(await resultPollingWanted(settings));
+  if (!wantResult) {
+    if (curResult) ops.push(ext.alarms.clear(ALARM_RESULT));
+  } else if (!curResult || curResult.periodInMinutes !== 1) {
+    ops.push(ext.alarms.create(ALARM_RESULT, { periodInMinutes: 1 }));
+  }
+  await Promise.all(ops);
 }
 
 ext.alarms.onAlarm.addListener(async alarm => {
@@ -1481,7 +1547,11 @@ const handlers = {
   },
 
   'apply': async () => ({ ok: true, rules: await applyRules(true) }),
-  'refresh-permissions': async () => { await refreshPermissions(); await applyRules(); return { ok: true, state: await getState() }; },
+  'refresh-permissions': async () => {
+    const changed = await refreshPermissions();
+    if (changed) await applyRules();
+    return { ok: true, changed, state: await getState() };
+  },
   'fetch-list': async () => runListFetch(),
   'sync-alarms': async () => { await syncAlarms(); return { ok: true }; },
 
@@ -1531,7 +1601,7 @@ const handlers = {
 
   'hash-state': async () => Object.assign({ ok: true }, await getHashStatus()),
 
-  'direct-status': async () => Object.assign({ ok: true }, (await getDirectStatus(true)) || { ready: false }),
+  'direct-status': async msg => Object.assign({ ok: true }, (await getDirectStatus(!!(msg && msg.force))) || { ready: false }),
 
   // 检查更新：先问本机服务（有缓存与完整发布说明），不可用时扩展直连 GitHub
   'check-update': async msg => await checkUpdate(!!(msg && msg.force)),
@@ -1558,13 +1628,12 @@ const handlers = {
 
   'poll-outbox': async () => {
     const r = await pollResults(true);
-    await syncAlarms();
-    return r;
+    return Object.assign({}, r, { hashState: await getHashStatus() });
   },
 
   'hash-forget': async () => {
     await ext.storage.local.remove([
-      K.intents, 'lastTask', K.hashSeen, K.hashResults, 'hashStatus',
+      K.intents, 'lastTask', 'hashSeen', 'hashResults', 'hashStatus',
       K.outboxRows, K.outboxReady, K.resultSince, K.verifyStatus,
     ]);
     return Object.assign({ ok: true }, await getHashStatus());
@@ -1901,7 +1970,8 @@ async function buildSelfCheck() {
 
   const bytes = await ext.storage.local.getBytesInUse(null).catch(() => 0);
   push(bytes > 1024 * 1024 ? 'warn' : 'ok', 'storage 占用 ' + Math.round(bytes / 1024) + ' KB');
-  push(st.mirrors.length > 60 ? 'warn' : 'ok', '镜像条数 ' + st.mirrors.length + '（上限 60）');
+  push(st.mirrors.length > MFL.MAX_MIRRORS_TOTAL ? 'warn' : 'ok',
+    '镜像条数 ' + st.mirrors.length + '（上限 ' + MFL.MAX_MIRRORS_TOTAL + '）');
 
   if (st.lastProbe) {
     const days = (Date.now() - st.lastProbe) / 86400000;
@@ -1998,6 +2068,34 @@ async function bootstrap(full) {
   maybeRefreshList(false).catch(() => {});
 }
 
-ext.runtime.onInstalled.addListener(() => { bootstrap(true).catch(() => {}); });
-ext.runtime.onStartup.addListener(() => { bootstrap(true).catch(() => {}); });
-bootstrap(false).catch(() => {});
+// 同一轮事件里可能同时触发顶层调用与 onInstalled/onStartup：
+// 合并成一次调度，有 full 需求就让首次执行直接走 full，不再重复跑两遍。
+let bootTimer = null;
+let bootFullWanted = false;
+let bootRunning = null;
+function runScheduledBootstrap() {
+  bootTimer = null;
+  if (bootRunning) return bootRunning;
+  bootRunning = (async () => {
+    try {
+      do {
+        const full = bootFullWanted;
+        bootFullWanted = false;
+        try { await bootstrap(full); }
+        catch (e) { dbg('boot', 'bootstrap 异常', String(e && e.message ? e.message : e)); }
+      } while (bootFullWanted);
+    } finally {
+      bootRunning = null;
+    }
+  })();
+  return bootRunning;
+}
+function scheduleBootstrap(full) {
+  if (full) bootFullWanted = true;
+  if (bootRunning || bootTimer) return;
+  // 推迟一个宏任务，让同轮的 onInstalled / onStartup 事件先合并进来
+  bootTimer = setTimeout(runScheduledBootstrap, 0);
+}
+ext.runtime.onInstalled.addListener(() => { scheduleBootstrap(true); });
+ext.runtime.onStartup.addListener(() => { scheduleBootstrap(true); });
+scheduleBootstrap(false);

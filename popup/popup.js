@@ -81,7 +81,7 @@ async function refresh() {
   const [s, h, d] = await Promise.all([
     ext.runtime.sendMessage({ type: 'get-state' }),
     ext.runtime.sendMessage({ type: 'hash-state' }).catch(() => null),
-    ext.runtime.sendMessage({ type: 'direct-status' }).catch(() => null),
+    ext.runtime.sendMessage({ type: 'direct-status', force: true }).catch(() => null),
   ]);
   if (s && s.settings) { lastState = s; render(s, h, d); }
   // 打开弹窗顺带触发一次结果拉取，避免校验完成后要等最多 1 分钟的闹钟
@@ -89,8 +89,8 @@ async function refresh() {
     const p = await ext.runtime.sendMessage({ type: 'poll-outbox' });
     if (p && p.ok) {
       const [h2, d2] = await Promise.all([
-        ext.runtime.sendMessage({ type: 'hash-state' }).catch(() => null),
-        ext.runtime.sendMessage({ type: 'direct-status' }).catch(() => null),
+        p.hashState ? Promise.resolve(p.hashState) : ext.runtime.sendMessage({ type: 'hash-state' }).catch(() => null),
+        ext.runtime.sendMessage({ type: 'direct-status', force: true }).catch(() => null),
       ]);
       if (lastState) render(lastState, h2, d2);
     }
