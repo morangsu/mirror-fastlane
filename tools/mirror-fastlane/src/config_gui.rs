@@ -15,10 +15,11 @@ use crate::setup;
 /// 用 `powershell.exe -STA -File` 运行；脚本较长，不能走 -EncodedCommand 的命令行长度上限）
 const GUI_TEMPLATE: &str = include_str!("config_gui.ps1");
 
-/// 渲染配置窗口脚本：把配置文件路径与端口替换成字面量。
-pub fn build_config_gui_script(config_file: &Path, port: u16) -> String {
+/// 渲染配置窗口脚本：把配置文件路径、端口与程序路径替换成字面量。
+pub fn build_config_gui_script(config_file: &Path, port: u16, exe_path: &Path) -> String {
     GUI_TEMPLATE
         .replace("__CONFIG_PATH__", &setup::ps_quote(&config_file.to_string_lossy()))
+        .replace("__EXE_PATH__", &setup::ps_quote(&exe_path.to_string_lossy()))
         .replace("__PORT__", &port.to_string())
 }
 
@@ -62,8 +63,8 @@ pub fn ensure_service_running(exe: &Path, task_name: &str, port: u16, log_file: 
 }
 
 /// 打开配置窗口并等待关闭；返回进程退出码（0 = 正常关闭）。
-pub fn open_config_window(config_file: &Path, port: u16) -> i32 {
-    let script = build_config_gui_script(config_file, port);
+pub fn open_config_window(config_file: &Path, port: u16, exe_path: &Path) -> i32 {
+    let script = build_config_gui_script(config_file, port, exe_path);
     match setup::run_powershell_ui(&script) {
         Some(0) => 0,
         Some(code) => {
@@ -91,13 +92,19 @@ mod tests {
     #[test]
     fn script_renders_paths_with_quotes_and_port() {
         let p = Path::new(r"C:\O'Brien Dir\config.json");
-        let s = build_config_gui_script(p, 19317);
+        let e = Path::new(r"C:\O'Brien Dir\mirror-fastlane.exe");
+        let s = build_config_gui_script(p, 19317, e);
         assert!(s.contains(r"$configPath = 'C:\O''Brien Dir\config.json'"));
+        assert!(s.contains(r"$exePath = 'C:\O''Brien Dir\mirror-fastlane.exe'"));
         assert!(s.contains("$port = 19317"));
         assert!(!s.contains("__CONFIG_PATH__"));
+        assert!(!s.contains("__EXE_PATH__"));
         assert!(!s.contains("__PORT__"));
         assert!(s.contains("X-MFL-Client"));
         assert!(s.contains("/config"));
+        assert!(s.contains("/browsers"));
+        assert!(s.contains("browserInstall"));
+        assert!(s.contains("--apply-browsers"));
         assert!(s.contains("startupToast"));
         assert!(s.contains("gopeedPath"));
         assert!(s.contains("UTF8Encoding($false)"));
@@ -112,7 +119,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mfl_guiparse_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let script = build_config_gui_script(&dir.join("config.json"), 19317);
+        let script = build_config_gui_script(&dir.join("config.json"), 19317, &dir.join("mirror-fastlane.exe"));
         let file = dir.join("config_gui.ps1");
         std::fs::write(&file, &script).unwrap();
         // 用 UTF-8 读取后再 ParseInput：Windows PowerShell 5.1 的 ParseFile 会把无 BOM 的 UTF-8 当 ANSI，

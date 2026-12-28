@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Mutex, RwLock};
 use mirror_fastlane::{
+    browser_ext::{self, EnvSnapshot},
     config::Config, config_gui, discover_download_dir, gopeed::resolve_gopeed_exe, intents::IntentStore,
     load_mirror_hosts, log, resolve_outbox_path, setup, task, verify, webhook, State,
 };
@@ -34,6 +35,7 @@ fn main() {
         let parent_pid = arg("--parent-pid").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
         let user_local_appdata = arg("--user-localappdata");
         let user_appdata = arg("--user-appdata");
+        let env_file = arg("--env-file");
         std::process::exit(setup::run_elevated(
             &data_dir,
             &source_exe,
@@ -42,6 +44,7 @@ fn main() {
             parent_pid,
             user_local_appdata,
             user_appdata,
+            env_file,
         ));
     }
 
@@ -64,6 +67,54 @@ fn main() {
     let no_notify = has("--no-notify");
     let config_file = arg("--config").map(PathBuf::from).unwrap_or_else(|| data_dir.join("config.json"));
     let config = Config::load(&config_file);
+
+    // 配置窗口离线/提权辅助：导出当前用户+系统环境变量快照
+    if has("--dump-env") {
+        let Some(out) = arg("--dump-env") else { std::process::exit(1); };
+        let env = EnvSnapshot::capture_local();
+        std::process::exit(if env.save_file(Path::new(&out)).is_ok() { 0 } else { 1 });
+    }
+    // 配置窗口离线探测：把浏览器实例与扩展状态写成 JSON 文件
+    if has("--dump-browsers") {
+        let Some(out) = arg("--dump-browsers") else { std::process::exit(1); };
+        let env_file = arg("--env-file");
+        let rep = browser_ext::inspect_from_env(&config, env_file.as_deref().map(Path::new));
+        let payload = serde_json::json!({
+            "ok": true,
+            "wantedVersion": rep.wanted_version,
+            "updatedAt": rep.updated_at,
+            "instances": rep.instances,
+        });
+        let ok = serde_json::to_string(&payload)
+            .ok()
+            .and_then(|txt| std::fs::write(&out, txt).ok())
+            .is_some();
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+    // 配置窗口保存浏览器勾选后以管理员身份应用策略（写入/移除 HKLM 策略）
+    if has("--apply-browsers") {
+        let eff_data_dir = arg("--data-dir")
+            .map(PathBuf::from)
+            .or_else(|| config_file.parent().map(|p| p.to_path_buf()))
+            .unwrap_or_else(|| data_dir.clone());
+        let eff_log = arg("--log")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| eff_data_dir.join("webhook-listener.log"));
+        if !setup::is_elevated() {
+            log(&eff_log, "SETUP apply-browsers aborted: process is not elevated");
+            std::process::exit(5);
+        }
+        let env_file = arg("--env-file");
+        let env = EnvSnapshot::load_or_capture(env_file.as_deref().map(Path::new));
+        let cfg = Config::load(&config_file);
+        let report = browser_ext::apply_from_env(&cfg, &env, &eff_log);
+        setup::write_extensions_status(&eff_data_dir, &report, &eff_log);
+        log(
+            &eff_log,
+            &format!("SETUP apply-browsers done instances={} notes={}", report.instances.len(), report.notes.join(" | ")),
+        );
+        std::process::exit(0);
+    }
     let intent_file = arg("--intents").map(PathBuf::from).unwrap_or_else(|| data_dir.join("intents.json"));
     let port = arg("--port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(config.port);
 
@@ -136,7 +187,7 @@ fn main() {
                 };
                 mirror_fastlane::toast::show("Mirror Fastlane", body);
             }
-            config_gui::open_config_window(&config_file, port);
+            config_gui::open_config_window(&config_file, port, &exe_path);
             return;
         }
         if setup::port_open(port) {

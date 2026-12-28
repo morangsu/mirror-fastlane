@@ -553,6 +553,7 @@ fn config_view(ctx: &Context, cfg: &Config, saved: bool) -> serde_json::Value {
         "effectiveDownloadDir": effective_dir.to_string_lossy(),
         "gopeedApiUrl": cfg.gopeed_api_url,
         "apiTokenConfigured": cfg.token_configured(),
+        "browserPrefs": cfg.browser_prefs,
         "ready": cfg.direct_mode && cfg.token_configured() && cfg.secret_configured(),
         "directMode": cfg.direct_mode,
         "gopeedApiOk": ctx.gopeed_api_ok.load(Ordering::Relaxed),
@@ -576,6 +577,12 @@ pub struct ConfigPatch {
     pub gopeed_api_url: Option<String>,
     #[serde(default, alias = "apiToken")]
     pub api_token: Option<String>,
+    /// 浏览器实例 key -> 是否自动安装/更新扩展（缺省 true）
+    #[serde(default, alias = "browserInstall")]
+    pub browser_install: Option<std::collections::BTreeMap<String, bool>>,
+    /// 关闭“已安装扩展，请手动移除”提醒的浏览器实例 key 列表
+    #[serde(default, alias = "browserDismiss")]
+    pub browser_dismiss: Option<Vec<String>>,
 }
 
 /// 校验并应用补丁；任一字段非法则整体不生效（返回给客户端 400）。
@@ -627,12 +634,42 @@ pub fn apply_config_patch(cfg: &mut Config, patch: &ConfigPatch) -> Result<(), S
             };
         }
     }
+    if let Some(map) = &patch.browser_install {
+        for (key, enabled) in map {
+            let k = key.trim();
+            if k.is_empty() || k.len() > 200 {
+                return Err("invalid-browser-key".into());
+            }
+            cfg.browser_prefs.set_enabled(k, *enabled);
+        }
+    }
+    if let Some(list) = &patch.browser_dismiss {
+        for key in list {
+            let k = key.trim();
+            if k.is_empty() || k.len() > 200 {
+                return Err("invalid-browser-key".into());
+            }
+            cfg.browser_prefs.dismiss(k);
+        }
+    }
     Ok(())
 }
 
 fn handle_config_get(ctx: &Context, cors: &str) -> Vec<u8> {
     let cfg = ctx.cfg();
     json_ok(&config_view(ctx, &cfg, false), cors)
+}
+
+/// `GET /browsers`：检测本机浏览器实例与扩展状态（只读，不写策略），供 exe 配置窗口展示与勾选
+fn handle_browsers(ctx: &Context, cors: &str) -> Vec<u8> {
+    let cfg = ctx.cfg();
+    let rep = crate::browser_ext::inspect_browsers(&cfg);
+    json_ok(&serde_json::json!({
+        "ok": true,
+        "wantedVersion": rep.wanted_version,
+        "updatedAt": rep.updated_at,
+        "instances": rep.instances,
+    }), cors)
 }
 
 fn handle_config_post(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
@@ -660,6 +697,16 @@ fn handle_config_post(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
         cfg.gopeed_api_url,
         patch.api_token.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false),
     ));
+    if patch.browser_install.is_some() || patch.browser_dismiss.is_some() {
+        log(
+            &ctx.log_file,
+            &format!(
+                "CONFIG browser prefs updated disabled={} dismissed={}",
+                cfg.browser_prefs.install.len(),
+                cfg.browser_prefs.reminder_dismissed.len()
+            ),
+        );
+    }
     json_ok(&config_view(ctx, &cfg, true), cors)
 }
 
@@ -978,6 +1025,7 @@ fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Context>) {
         || path.starts_with("/result")
         || path.starts_with("/dispatch")
         || path.starts_with("/update")
+        || path.starts_with("/browsers")
         || path.starts_with("/config");
     let secret_ok = secret_matches(ctx.cfg().client_secret.trim(), &client);
     let pair_origin_ok = matches!(&origin, Some(o) if is_extension_origin(o));
@@ -1002,6 +1050,8 @@ fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Context>) {
         handle_results(&ctx, &path, &cors)
     } else if method == "GET" && path.starts_with("/config") {
         handle_config_get(&ctx, &cors)
+    } else if method == "GET" && path.starts_with("/browsers") {
+        handle_browsers(&ctx, &cors)
     } else if method == "POST" && path.starts_with("/config") {
         handle_config_post(&ctx, &body, &cors)
     } else if method == "POST" && path.starts_with("/dispatch") {
@@ -1610,6 +1660,53 @@ mod tests {
         assert!(bad_resp.contains("gopeed-path-not-found"));
         assert!(!ctx.cfg().startup_toast, "非法补丁不应部分生效");
         assert_eq!(Config::load(&ctx.config_file).gopeed_path, fake_exe.to_string_lossy());
+    }
+
+    #[test]
+    fn config_api_saves_browser_prefs_and_browsers_endpoint_requires_secret() {
+        let s = "d".repeat(32);
+        let ctx = Arc::new(test_ctx(&s));
+
+        let unauth = call_shared(&ctx, "GET /browsers HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(unauth.starts_with("HTTP/1.1 401"), "{}", unauth);
+        let web = call_shared(&ctx, "GET /browsers HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\n\r\n");
+        assert!(web.starts_with("HTTP/1.1 403"), "{}", web);
+
+        let get = call_shared(&ctx, &format!(
+            "GET /browsers HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
+        assert!(get.starts_with("HTTP/1.1 200"), "{}", get);
+        let v = json_body(&get);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["wantedVersion"], crate::browser_ext::wanted_version());
+        assert!(v["instances"].is_array());
+
+        let body = r#"{"browserInstall":{"firefox-0000000000000001":false},"browserDismiss":["firefox-0000000000000001"]}"#;
+        let post = call_shared(&ctx, &format!(
+            "POST /config HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, body.len(), body));
+        assert!(post.starts_with("HTTP/1.1 200"), "{}", post);
+        let live = ctx.cfg();
+        assert!(!live.browser_prefs.enabled("firefox-0000000000000001"));
+        assert!(live.browser_prefs.dismissed("firefox-0000000000000001"));
+        let saved = Config::load(&ctx.config_file);
+        assert!(!saved.browser_prefs.enabled("firefox-0000000000000001"));
+        assert!(saved.browser_prefs.dismissed("firefox-0000000000000001"));
+
+        // 重新勾选：移除禁用记录，恢复缺省 true
+        let body2 = r#"{"browserInstall":{"firefox-0000000000000001":true}}"#;
+        let post2 = call_shared(&ctx, &format!(
+            "POST /config HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, body2.len(), body2));
+        assert!(post2.starts_with("HTTP/1.1 200"), "{}", post2);
+        assert!(ctx.cfg().browser_prefs.enabled("firefox-0000000000000001"));
+        assert!(ctx.cfg().browser_prefs.install.is_empty());
+
+        // 非法 key 整单拒绝
+        let bad = r#"{"browserInstall":{"":false}}"#;
+        let bad_resp = call_shared(&ctx, &format!(
+            "POST /config HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, bad.len(), bad));
+        assert!(bad_resp.starts_with("HTTP/1.1 400"), "{}", bad_resp);
     }
 
     #[test]

@@ -47,7 +47,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNORMAL,
 };
 
-use crate::browser_ext::{self, ExtensionsReport, UserPaths};
+use crate::browser_ext::{self, EnvSnapshot, ExtensionsReport, UserPaths};
 use crate::config::Config;
 use crate::gopeed::{resolve_gopeed_exe, terminate_process};
 use crate::gopeed_setup::{self, SyncReport};
@@ -57,7 +57,7 @@ use crate::{log, now_ms};
 pub const TASK_NAME: &str = "Mirror Fastlane";
 /// 自举/安装流程版本；改动计划任务参数、浏览器扩展策略或 Gopeed 自动配置时加 1，
 /// 让旧安装双击 exe 时重新提权更新
-pub const SETUP_VERSION: u32 = 2;
+pub const SETUP_VERSION: u32 = 3;
 const SETUP_FILE: &str = "setup.json";
 const EXTENSIONS_STATUS_FILE: &str = "extensions-status.json";
 const EXE_NAME: &str = "mirror-fastlane.exe";
@@ -605,7 +605,7 @@ fn write_marker(data_dir: &Path, task_name: &str, exe: &Path) -> std::io::Result
     std::fs::write(data_dir.join(SETUP_FILE), format!("{}\n", text))
 }
 
-fn write_extensions_status(data_dir: &Path, report: &ExtensionsReport, log_file: &Path) {
+pub fn write_extensions_status(data_dir: &Path, report: &ExtensionsReport, log_file: &Path) {
     let path = data_dir.join(EXTENSIONS_STATUS_FILE);
     match serde_json::to_string_pretty(report) {
         Ok(text) => {
@@ -626,6 +626,7 @@ fn setup_elevated(
     log_file: &Path,
     cfg: &Config,
     user_paths: &UserPaths,
+    env: &EnvSnapshot,
 ) -> i32 {
     let me = unsafe { GetCurrentProcessId() };
     let (actual_parent, _) = parent_info();
@@ -637,8 +638,8 @@ fn setup_elevated(
         return 3;
     }
 
-    // 浏览器扩展：仅在缺失或版本过旧时写入官方商店自动安装策略（需要管理员）
-    let ext_report = browser_ext::apply_all(user_paths, log_file);
+    // 浏览器扩展：按配置里每个浏览器实例的勾选（默认全选）写入/移除安装策略（需要管理员）
+    let ext_report = browser_ext::apply_all(cfg, env, user_paths, log_file);
     write_extensions_status(data_dir, &ext_report, log_file);
 
     let target_exe = data_dir.join(EXE_NAME);
@@ -691,6 +692,7 @@ fn elevate_setup(
     user: &str,
     parent_pid: u32,
     user_paths: &UserPaths,
+    env_file: Option<&Path>,
 ) -> Result<i32, String> {
     let mut params = format!(
         "--setup-elevated --data-dir {} --source-exe {} --task-name {} --user {} --parent-pid {}",
@@ -713,6 +715,11 @@ fn elevate_setup(
             " --user-appdata {}",
             quote_arg(&user_paths.appdata.to_string_lossy())
         ));
+    }
+    // 把普通权限阶段捕获的环境变量（用户变量 + 系统变量）带到管理员进程，
+    // 避免 UAC 换成另一个管理员账户时读不到原用户的 SCOOP / ChocolateyInstall 等路径
+    if let Some(ef) = env_file {
+        params.push_str(&format!(" --env-file {}", quote_arg(&ef.to_string_lossy())));
     }
     let verb = wide("runas");
     let file = wide(&source_exe.to_string_lossy());
@@ -835,19 +842,13 @@ fn notify_success(
     lines.push("【浏览器扩展】".into());
     let mut shown_ext = false;
     if let Some(ext) = extensions {
-        for (browser, entry) in [("Edge", &ext.edge), ("Firefox", &ext.firefox)] {
-            if entry.installed || entry.action != "not-installed" {
-                lines.push(format!("• {}：{}", browser, entry.message));
-                shown_ext = true;
-            }
-        }
-        if ext.chrome.installed {
-            lines.push(format!("• Chrome：{}", ext.chrome.message));
+        for inst in &ext.instances {
+            lines.push(format!("• {}：{}", inst.label, inst.message));
             shown_ext = true;
         }
     }
     if !shown_ext {
-        lines.push("未检测到 Edge / Firefox；安装浏览器后重新双击本程序即可自动配置扩展。".into());
+        lines.push("未检测到 Edge / Firefox / Chrome；安装浏览器后重新双击本程序即可自动配置扩展。".into());
     }
     lines.push(String::new());
     lines.push("【Gopeed】".into());
@@ -909,6 +910,7 @@ pub fn bootstrap(data_dir: &Path, config_file: &Path, exe: &Path, task_name: &st
             user_paths.appdata.display()
         ),
     );
+    let env = EnvSnapshot::capture_local();
     let cfg = prepare_config(config_file, &log_file);
     if let Err(e) = cfg.save(config_file) {
         log(&log_file, &format!("SETUP save config failed: {}", e));
@@ -952,10 +954,33 @@ pub fn bootstrap(data_dir: &Path, config_file: &Path, exe: &Path, task_name: &st
             &log_file,
             &cfg,
             &user_paths,
+            &env,
         )
     } else {
         let (parent_pid, _) = parent_info();
-        match elevate_setup(data_dir, &elevate_exe, task_name, &current_user(), parent_pid, &user_paths) {
+        // 写一份环境快照供管理员进程使用（原用户的用户变量 + 系统变量）
+        let env_file = std::env::temp_dir().join(format!(
+            "mfl-user-env-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let env_arg = if env.save_file(&env_file).is_ok() {
+            Some(env_file.clone())
+        } else {
+            log(&log_file, "SETUP 写环境变量快照失败，管理员阶段将自行读取环境");
+            None
+        };
+        let result = elevate_setup(
+            data_dir,
+            &elevate_exe,
+            task_name,
+            &current_user(),
+            parent_pid,
+            &user_paths,
+            env_arg.as_deref(),
+        );
+        let _ = std::fs::remove_file(&env_file);
+        match result {
             Ok(c) => c,
             Err(e) => {
                 log(&log_file, &format!("SETUP elevation failed: {}", e));
@@ -986,16 +1011,17 @@ pub fn bootstrap(data_dir: &Path, config_file: &Path, exe: &Path, task_name: &st
     let ext_report = std::fs::read_to_string(data_dir.join(EXTENSIONS_STATUS_FILE))
         .ok()
         .and_then(|s| serde_json::from_str::<ExtensionsReport>(&s).ok());
-    log(
-        &log_file,
-        &format!(
-            "SETUP done task={} edge={} firefox={} chrome={}",
-            task_name,
-            ext_report.as_ref().map(|r| r.edge.action.as_str()).unwrap_or("unknown"),
-            ext_report.as_ref().map(|r| r.firefox.action.as_str()).unwrap_or("unknown"),
-            ext_report.as_ref().map(|r| r.chrome.action.as_str()).unwrap_or("unknown"),
-        ),
-    );
+    let ext_summary = ext_report
+        .as_ref()
+        .map(|r| {
+            r.instances
+                .iter()
+                .map(|i| format!("{}={}", i.kind, i.action))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    log(&log_file, &format!("SETUP done task={} ext=[{}]", task_name, ext_summary));
     notify_success(data_dir, config_file, &log_file, &gopeed_report, ext_report.as_ref())
 }
 
@@ -1008,6 +1034,7 @@ pub fn run_elevated(
     parent_pid: u32,
     user_local_appdata: Option<String>,
     user_appdata: Option<String>,
+    env_file: Option<String>,
 ) -> i32 {
     if std::fs::create_dir_all(data_dir).is_err() {
         return 1;
@@ -1034,6 +1061,16 @@ pub fn run_elevated(
     }
     let effective_user = if user.trim().is_empty() { current_user() } else { user.to_string() };
     let user_paths = UserPaths::from_args(user_local_appdata, user_appdata);
+    let env = EnvSnapshot::load_or_capture(env_file.as_deref().map(Path::new));
+    log(
+        &log_file,
+        &format!(
+            "SETUP env snapshot scoop={} scoop_global={} choco={}",
+            env.get("SCOOP").unwrap_or("<unset>"),
+            env.get("SCOOP_GLOBAL").unwrap_or("<unset>"),
+            env.get("CHOCOLATEYINSTALL").unwrap_or("<unset>"),
+        ),
+    );
     let code = setup_elevated(
         data_dir,
         source_exe,
@@ -1043,6 +1080,7 @@ pub fn run_elevated(
         &log_file,
         &cfg,
         &user_paths,
+        &env,
     );
     log(&log_file, &format!("SETUP elevated end code={}", code));
     code
