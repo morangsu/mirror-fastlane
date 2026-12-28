@@ -16,7 +16,7 @@ import { createHash } from 'node:crypto';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT = join(ROOT, 'tools', 'verify-release.mjs');
-const V = '1.4.16';
+const V = '1.4.17';
 const SRC_PREFIX = `mirror-fastlane-source-${V}`;
 const sha256 = buf => createHash('sha256').update(buf).digest('hex');
 // 用生产私钥签过一次的清单夹具（内容固定，只有公钥能验；测试不需要接触私钥）
