@@ -296,46 +296,50 @@
     Gopeed API 令牌只留在本机配置文件、不进入浏览器。<b>请自行审查其源码与安全性</b>。
   </div>
 
-  <h2>本机服务配置</h2>
+  <h2>下载接管与资源嗅探</h2>
+  <div class="card" id="takeoverCard">
+    <div class="row">
+      <div class="k"><b>通用下载接管</b><small>把浏览器下载交给本机 Gopeed。默认仅保留 GitHub 链接的镜像与校验；选「所有 https 网站」时会申请访问所有 https 站点、webRequest 与通知权限</small></div>
+      <select id="takeoverMode">
+        <option value="github-only">仅 GitHub 链接（默认）</option>
+        <option value="all-https">所有 https 网站下载</option>
+        <option value="off">关闭下载接管</option>
+      </select>
+    </div>
+    <div class="row">
+      <div class="k"><b>最小接管大小（KB）</b><small>小于该大小的下载交给浏览器原生下载（大小未知时仍接管）</small></div>
+      <input type="number" id="takeoverMinKb" min="0" step="64" style="width:120px">
+    </div>
+    <div class="row">
+      <div class="k"><b>排除域名</b><small>每行一个，支持精确 host 或 <code>*.example.com</code></small></div>
+      <textarea id="takeoverExcludeHosts" rows="2" style="width:300px;padding:5px 8px;border:1px solid var(--bd);border-radius:6px;font-size:12.5px;background:transparent;color:inherit" placeholder="例如：*.bank.com"></textarea>
+    </div>
+    <div class="row">
+      <div class="k"><b>排除扩展名</b><small>逗号分隔；这些文件继续用浏览器原生下载（默认含 html、pdf 等直接展示类型）</small></div>
+      <input type="text" id="takeoverExcludeExts" placeholder="html, pdf, json" style="max-width:300px">
+    </div>
+    <div class="row">
+      <div class="k"><b>右键菜单</b><small>在链接 / 视频 / 音频 / 图片上显示「用 Mirror Fastlane 下载（Gopeed）」</small></div>
+      <input type="checkbox" id="ctxMenuEnabled">
+    </div>
+    <div class="row">
+      <div class="k"><b>资源嗅探</b><small>发现当前页面的视频 / 音频 / HLS / DASH / 压缩包候选，在弹窗中点选后下载；开启时需申请读取所有 https 站点与脚本注入权限</small></div>
+      <input type="checkbox" id="sniffEnabled">
+    </div>
+    <div class="row">
+      <div class="k"><small>Cookie / Referer / Authorization 等请求头只保存在扩展内存中（60 秒过期、单次使用），只发往本机服务；嗅探候选只存在本机会话存储，不上传。</small></div>
+      <button id="saveTakeover" class="primary">保存下载接管设置</button>
+    </div>
+  </div>
+
+  <h2>本机服务</h2>
   <div class="card" id="svcCard">
     <div class="row">
-      <div class="k"><b>本机服务</b><small id="svcStatus">正在读取…</small></div>
-      <button id="svcReload">刷新</button>
+      <div class="k"><b>本机服务状态</b><small id="svcStatus">正在读取…</small></div>
+      <button id="svcReload">刷新状态</button>
     </div>
     <div class="row">
-      <div class="k"><b>Gopeed 程序路径</b><small>找不到 Gopeed 时手动填写 <code>gopeed.exe</code> 的完整路径（如 <code>D:\scoop\apps\gopeed\current\gopeed.exe</code>）；留空则按注册表与常见目录自动探测</small></div>
-      <span>
-        <input type="text" id="svcGopeedPath" placeholder="留空 = 自动探测" style="max-width:300px">
-        <button id="svcProbe">自动探测</button>
-      </span>
-    </div>
-    <div class="row">
-      <div class="k"><b>自动拉起 Gopeed</b><small>点击下载时若 Gopeed 未运行，以隐藏窗口启动它</small></div>
-      <input type="checkbox" id="svcAutoLaunch">
-    </div>
-    <div class="row">
-      <div class="k"><b>空闲自动退出</b><small>下载任务全部结束后，结束由本机服务拉起的 Gopeed；用户手动打开的实例不受影响</small></div>
-      <input type="checkbox" id="svcAutoExit">
-    </div>
-    <div class="row">
-      <div class="k"><b>启动提示（toast）</b><small>双击 exe 时在屏幕右上角提示「已启动 / 已在运行」；取消勾选即关闭</small></div>
-      <input type="checkbox" id="svcStartupToast">
-    </div>
-    <div class="row">
-      <div class="k"><b>下载目录</b><small>哈希校验时在此目录查找完成文件；留空使用系统默认下载目录</small></div>
-      <input type="text" id="svcDownloadDir" placeholder="留空 = 默认下载目录" style="max-width:420px">
-    </div>
-    <div class="row">
-      <div class="k"><b>Gopeed API 地址</b><small>默认 <code>http://127.0.0.1:9999</code>；安装时已自动写入 Gopeed，无需手动开启 TCP API</small></div>
-      <input type="text" id="svcGopeedApiUrl" placeholder="http://127.0.0.1:9999" style="max-width:260px">
-    </div>
-    <div class="row">
-      <div class="k"><b>Gopeed API 令牌</b><small id="svcTokenHint">已自动配置（只写不读；留空表示不修改）</small></div>
-      <input type="password" id="svcApiToken" placeholder="留空 = 不修改已有令牌" style="max-width:320px">
-    </div>
-    <div class="row">
-      <div class="k"><small>与 exe 配置窗口（双击 exe）共用同一份 <code>%LOCALAPPDATA%\MirrorFastlane\config.json</code>；保存后立即生效，无需重启服务。</small></div>
-      <button id="svcSave" class="primary">保存本机服务配置</button>
+      <div class="k"><small>Gopeed 路径、自动拉起/退出、下载目录、API 令牌、启动提示等 exe 配置请<b>双击 <code>mirror-fastlane.exe</code> 打开设置窗口</b>修改，或直接编辑 <code>%LOCALAPPDATA%\MirrorFastlane\config.json</code>。扩展只展示服务状态，不再修改本机程序配置。</small></div>
     </div>
   </div>
 

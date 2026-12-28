@@ -351,6 +351,10 @@ try {
         rawSame: (document.getElementById('rawEnabled')||{}).checked ===
                  (document.getElementById('rawEnabled2')||{}).checked,
         selfCheckBtn: !!document.getElementById('selfCheck'),
+        takeoverUi: !!document.getElementById('takeoverMode') && !!document.getElementById('saveTakeover'),
+        sniffUi: !!document.getElementById('sniffEnabled') && !!document.getElementById('ctxMenuEnabled'),
+        noSvcEdit: !document.getElementById('svcSave') && !document.getElementById('svcApiToken') && !document.getElementById('svcGopeedPath'),
+        svcStatusUi: !!document.getElementById('svcStatus'),
         i18nCount: document.querySelectorAll('[data-i18n]').length,
         title: (document.querySelector('h1')||{}).textContent || '' }))()`,
       returnByValue: true,
@@ -365,6 +369,24 @@ try {
     ok('设置页有一键自检按钮', v.selfCheckBtn, String(v.selfCheckBtn));
     ok('设置页关键标签已挂双语字典', v.i18nCount >= 30 && TARGET_NAMES.includes(v.title),
       JSON.stringify({ count: v.i18nCount, title: v.title }));
+    ok('设置页提供下载接管与嗅探设置、且不再编辑 exe 配置',
+      v.takeoverUi && v.sniffUi && v.svcStatusUi && v.noSvcEdit,
+      JSON.stringify({ takeover: v.takeoverUi, sniff: v.sniffUi, status: v.svcStatusUi, noEdit: v.noSvcEdit }));
+
+    const sniffApi = (await pc.call('Runtime.evaluate', {
+      expression: `(async () => {
+        const s = await chrome.runtime.sendMessage({ type: 'get-state' });
+        const r = await chrome.runtime.sendMessage({ type: 'sniff-list', tabId: 1 });
+        return { mode: s.settings.takeover && s.settings.takeover.mode,
+                 sniff: !!(s.settings.sniff && s.settings.sniff.enabled),
+                 ctx: !!(s.settings.contextMenu && s.settings.contextMenu.enabled),
+                 listOk: !!(r && r.ok === true && Array.isArray(r.candidates)) };
+      })()`,
+      returnByValue: true, awaitPromise: true,
+    })).result.value;
+    ok('新设置默认值与 sniff-list 消息可用',
+      sniffApi && sniffApi.mode === 'github-only' && sniffApi.sniff === false && sniffApi.ctx === true && sniffApi.listOk,
+      JSON.stringify(sniffApi));
 
     // 回归：连续勾选「启用哈希校验」+「自动记录」，两个开关必须同时为 true。
     // 以前第二次点击会用页面里过期的 state 拼 patch，把第一次的 enabled 覆盖回 false。

@@ -25,6 +25,9 @@ pub struct Intent {
     pub size: i64,
     #[serde(default)]
     pub ts: i64,
+    /// 任务类型：空/`github` = 镜像 + 哈希校验；`generic` = 通用下载（完成时不做 SHA-256）
+    #[serde(default)]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,7 +98,7 @@ mod tests {
     fn intent(id: &str, ts: i64) -> Intent {
         Intent { task_id: id.into(), name: "a.zip".into(), url: "https://github.com/o/r/a.zip".into(),
             expected: "a".repeat(64), source: "api-digest".into(), repo: "o/r".into(), tag: "v1".into(),
-            asset_id: 42, size: 100, ts }
+            asset_id: 42, size: 100, ts, kind: "github".into() }
     }
 
     #[test]

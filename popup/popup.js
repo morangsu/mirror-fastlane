@@ -76,6 +76,89 @@ function bestKbps(s) {
   return m && m.stats ? m.stats.kbps : 0;
 }
 
+let sniffSeq = 0;
+const SNIFF_KIND = { video: '视频', audio: '音频', hls: 'HLS', dash: 'DASH', archive: '压缩包', other: '资源' };
+
+function fmtSize(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '';
+  if (v >= 1024 * 1024 * 1024) return (v / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  if (v >= 1024 * 1024) return (v / 1024 / 1024).toFixed(1) + ' MB';
+  if (v >= 1024) return (v / 1024).toFixed(0) + ' KB';
+  return v + ' B';
+}
+
+async function activeTabId() {
+  try {
+    const arr = await ext.tabs.query({ active: true, currentWindow: true });
+    return arr && arr[0] ? arr[0].id : undefined;
+  } catch { return undefined; }
+}
+
+function renderSniff(candidates, enabled) {
+  const card = $('sniffCard');
+  const list = $('sniffList');
+  if (!card || !list) return;
+  list.textContent = '';
+  if (!Array.isArray(candidates) || !candidates.length) { card.style.display = 'none'; return; }
+  card.style.display = '';
+  $('sniffCount').textContent = '（' + candidates.length + '）';
+  for (const c of candidates.slice(0, 20)) {
+    const row = document.createElement('div');
+    row.className = 'sniff-item';
+    const info = document.createElement('div');
+    info.className = 'sniff-info';
+    const name = document.createElement('div');
+    name.className = 'sniff-name';
+    name.textContent = c.fileName || MFL.fileNameFromUrl(c.url) || c.url;
+    name.title = c.url;
+    const meta = document.createElement('div');
+    meta.className = 'sniff-meta';
+    meta.textContent = [SNIFF_KIND[c.kind] || c.kind || '资源', fmtSize(c.size), c.from === 'hook' ? '播放器' : c.from === 'perf' ? '页面性能' : c.from === 'dom' ? '页面' : '网络'].filter(Boolean).join(' · ');
+    info.appendChild(name);
+    info.appendChild(meta);
+    const btn = document.createElement('button');
+    btn.textContent = '下载';
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = '提交中…';
+      let r = null;
+      try { r = await ext.runtime.sendMessage({ type: 'sniff-download', id: c.id }); } catch { r = null; }
+      if (r && r.ok) {
+        btn.textContent = '已提交';
+        $('hint').textContent = '已交给 Gopeed：' + (r.name || name.textContent);
+      } else {
+        btn.disabled = false;
+        btn.textContent = '重试';
+        $('hint').textContent = '提交失败：' + ((r && r.reason) || '本机服务未就绪');
+      }
+    });
+    row.appendChild(info);
+    row.appendChild(btn);
+    list.appendChild(row);
+  }
+  if (!enabled) $('sniffCount').textContent += ' · 嗅探未开启';
+}
+
+async function refreshSniff() {
+  const seq = ++sniffSeq;
+  try {
+    const tabId = await activeTabId();
+    if (tabId === undefined) { renderSniff([], false); return; }
+    const r = await ext.runtime.sendMessage({ type: 'sniff-list', tabId });
+    if (seq !== sniffSeq) return;
+    renderSniff((r && r.candidates) || [], !!(r && r.enabled));
+  } catch { /* ignore */ }
+}
+
+$('sniffClear').addEventListener('click', async () => {
+  try {
+    const tabId = await activeTabId();
+    await ext.runtime.sendMessage({ type: 'sniff-clear', tabId });
+  } catch { /* ignore */ }
+  renderSniff([], false);
+});
+
 let lastState = null;
 async function refresh() {
   const [s, h, d] = await Promise.all([
@@ -95,6 +178,7 @@ async function refresh() {
       if (lastState) render(lastState, h2, d2);
     }
   } catch { /* 本机服务不可用时保持上面的未连接状态 */ }
+  refreshSniff();
 }
 
 $('enabled').addEventListener('change', async e => {

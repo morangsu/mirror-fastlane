@@ -57,7 +57,18 @@ node build.mjs   # 产出 dist/edge、dist/firefox
    - **Gopeed**：自动开启 TCP API、生成随机令牌写入服务配置，并离线写进 Gopeed 的 `bbolt` 配置库（自动开启 Webhook 指到本机服务、关掉会互相干扰的开关），同时把下载目录等同步过去。Gopeed 正在运行时不会改它的库，等服务在后台检测到它退出后补写；首次由服务拉起 Gopeed 时也会在拉起前后各同步一次。**不再需要手工打开 HTTP API、填令牌或加 Webhook。**
    - **扩展密钥**：不用从设置窗口复制粘贴——扩展会自己通过仅限扩展来源的 `POST /pair` 向本机服务领取密钥；扩展设置页也留了「自动获取」按钮，配置窗口有「复制服务密钥」按钮兜底。
 
-   完成后以**普通权限**启动服务并弹窗汇总各浏览器扩展与 Gopeed 的配置结果；之后开机登录直接以普通权限运行，**再次双击 exe 会打开设置窗口**（同时弹一个可关闭的启动提示 toast），可以改 Gopeed 路径、自动拉起/退出、下载目录、API 令牌，以及勾选/取消要自动安装扩展的浏览器（保存后按需再申请一次管理员权限应用策略）；扩展设置页的「本机服务配置」卡片读写同一份 `config.json`，保存即生效。点击下载时服务会自动以隐藏窗口拉起 Gopeed，下载与校验完成后自动结束它拉起的进程（用户手动打开的 Gopeed 不受影响）。详见 [哈希校验说明](docs/hash-verify.md)。
+   完成后以**普通权限**启动服务并弹窗汇总各浏览器扩展与 Gopeed 的配置结果；之后开机登录直接以普通权限运行，**再次双击 exe 会打开设置窗口**（同时弹一个可关闭的启动提示 toast），可以改 Gopeed 路径、自动拉起/退出、下载目录、API 令牌，以及勾选/取消要自动安装扩展的浏览器（保存后按需再申请一次管理员权限应用策略）。**exe 相关配置只在 exe 设置窗口或直接编辑 `config.json` 修改**，扩展设置页只读展示本机服务状态并自动领取密钥。点击下载时服务会自动以隐藏窗口拉起 Gopeed，下载与校验完成后自动结束它拉起的进程（用户手动打开的 Gopeed 不受影响）。详见 [哈希校验说明](docs/hash-verify.md)。
+
+## 通用下载接管与资源嗅探（可选）
+
+默认只接管 GitHub 下载链接（镜像 + SHA-256 校验）；可在扩展设置页「下载接管与资源嗅探」按需打开：
+
+- **通用下载接管**：接管模式选「所有 https 网站下载」后，浏览器触发的下载（Chrome/Edge `downloads` 事件、Firefox 阻塞式 `webRequest` 附件识别）会暂停并交给本机服务 → Gopeed；成功后取消浏览器下载项，失败/超时恢复原生下载，不产生双份文件。GitHub 域名始终继续走原有镜像与校验链路。默认排除 html/pdf/json 等直接展示类型，可配置最小大小、排除域名、排除扩展名。
+- **请求头透传**：`webRequest` 捕获的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language / Origin 仅保存在扩展内存（60 秒过期、单次消费、不写日志），只发往本机服务（`127.0.0.1:19317`）；本机服务再次按白名单校验后随 Gopeed `resolve` 的 `req.extra.header` 透传（并强制 `Accept-Encoding: identity`）。
+- **右键菜单**：链接 / 视频 / 音频 / 图片 → 「用 Mirror Fastlane 下载（Gopeed）」。
+- **资源嗅探**：开启后动态注册 `content/sniff-bridge.js` 与 `inject/sniff-main.js`（MAIN world hook `fetch`/XHR/媒体 src），并用 `webRequest` 观察媒体/流媒体/压缩包 MIME；候选只存在本机会话存储（单页最多 50 条、30 分钟过期），在弹窗「本页资源」中列表展示，用户点「下载」才提交。直链媒体 / HLS / DASH 交给 Gopeed（若 Gopeed 不支持带请求头解析 m3u8，仅保留识别提示）。
+- **权限按需申请**：开启「所有 https 网站」或「资源嗅探」时，才在点击手势中申请 `https://*/*`、`webRequest`、`scripting`（Firefox 另加 `webRequestBlocking`）；默认安装不增加任何主机权限弹窗。原 GitHub 专属 `api.github.com` 权限逻辑不变。
+- **安全边界**：`/dispatch` 的 `kind:"generic"` 只接受 https 公网地址，拒绝用户名密码、本地主机与私网/回环/链路本地 IP（SSRF 防护），请求头白名单/条数/大小限制；本机服务仍要求 `X-MFL-Client` 与扩展 Origin。通用下载完成后**不做 SHA-256**（无期望值可比对），只推送完成/失败结果。
 
 ## 检查更新
 

@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -174,6 +175,12 @@ pub struct DispatchRequest {
     pub size: i64,
     #[serde(default)]
     pub ts: i64,
+    /// `github`（缺省）= 镜像 + 哈希校验；`generic` = 通用下载
+    #[serde(default)]
+    pub kind: String,
+    /// generic 下载透传的请求头（只允许白名单键，服务端再次校验）
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl DispatchRequest {
@@ -452,7 +459,190 @@ fn spawn_idle_exit_check(ctx: &Arc<Context>, delay_ms: u64, reason: &'static str
     });
 }
 
+const DISPATCH_BODY_MAX: usize = 64 * 1024;
+const GENERIC_HEADER_MAX: usize = 16;
+const GENERIC_HEADER_BYTES_MAX: usize = 8192;
+
+fn is_private_ipv4(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    let mut oct = [0u16; 4];
+    for (i, p) in parts.iter().enumerate() {
+        let Ok(n) = p.parse::<u16>() else { return false };
+        if n > 255 { return true; }
+        oct[i] = n;
+    }
+    oct[0] == 0
+        || oct[0] == 10
+        || oct[0] == 127
+        || (oct[0] == 169 && oct[1] == 254)
+        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
+        || (oct[0] == 192 && oct[1] == 168)
+        || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+}
+
+/// 通用下载 URL 校验：仅 https、无凭据、公网主机（与扩展侧 core.js 语义一致）
+fn validate_generic_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() || url.len() > 4096 { return Err("invalid url length"); }
+    if !url.starts_with("https://") { return Err("generic url must be https"); }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) { return Err("invalid url characters"); }
+    let rest = &url[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() { return Err("missing host"); }
+    if authority.contains('@') { return Err("url credentials not allowed"); }
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some(end) = stripped.find(']') else { return Err("bad ipv6 host"); };
+        &stripped[..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let h = host.to_ascii_lowercase();
+    if h.is_empty() { return Err("missing host"); }
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h == "0.0.0.0" {
+        return Err("private host not allowed");
+    }
+    if is_private_ipv4(&h) { return Err("private host not allowed"); }
+    if h.contains(':') {
+        if h == "::" || h == "::1" || h.starts_with("fc") || h.starts_with("fd")
+            || h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb")
+            || h.starts_with("::ffff:")
+        {
+            return Err("private host not allowed");
+        }
+        return Ok(());
+    }
+    if !h.contains('.') { return Err("invalid host"); }
+    Ok(())
+}
+
+fn canonical_header_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cookie" => Some("Cookie"),
+        "referer" => Some("Referer"),
+        "authorization" => Some("Authorization"),
+        "user-agent" => Some("User-Agent"),
+        "accept" => Some("Accept"),
+        "accept-language" => Some("Accept-Language"),
+        "origin" => Some("Origin"),
+        _ => None,
+    }
+}
+
+/// 白名单请求头清洗：未知键/换行/超长/超量整单拒绝（400），不静默丢弃伪造头
+fn sanitize_generic_headers(raw: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut out: BTreeMap<String, String> = BTreeMap::new();
+    let mut total = 0usize;
+    for (k, v) in raw {
+        let Some(canon) = canonical_header_name(k) else { return Err("header not allowed"); };
+        let val = v.trim();
+        if val.is_empty() || val.len() > 4096 || val.chars().any(|c| c.is_control()) {
+            return Err("invalid header value");
+        }
+        if out.len() >= GENERIC_HEADER_MAX || total + val.len() > GENERIC_HEADER_BYTES_MAX {
+            return Err("too many headers");
+        }
+        out.insert(canon.to_string(), val.to_string());
+        total += val.len();
+    }
+    Ok(out)
+}
+
+/// 通用下载（非 GitHub 站点）：校验 URL/请求头后调用 Gopeed，意图标记 kind=generic（完成不做哈希）
+fn handle_dispatch_generic(ctx: &Context, req: &DispatchRequest, cors: &str) -> Vec<u8> {
+    let cfg = ctx.cfg();
+    let url = req.url().trim().to_string();
+    if let Err(why) = validate_generic_url(&url) {
+        log(&ctx.log_file, &format!("DISPATCH generic rejected url: {}", why));
+        return json_err("400 Bad Request", why, cors);
+    }
+    let headers = match sanitize_generic_headers(&req.headers) {
+        Ok(h) => h,
+        Err(why) => {
+            log(&ctx.log_file, &format!("DISPATCH generic rejected header: {}", why));
+            return json_err("400 Bad Request", why, cors);
+        }
+    };
+    let dl_dir = if cfg.download_dir.trim().is_empty() {
+        ctx.download_dir.to_string_lossy().to_string()
+    } else { cfg.download_dir.clone() };
+
+    if let Err(reason) = ensure_gopeed_ready(ctx) {
+        log(&ctx.log_file, &format!("DISPATCH generic aborted: {} (gopeed not ready)", reason));
+        return json_err("502 Bad Gateway", reason, cors);
+    }
+
+    // 请求头为空时保持旧的 resolve 形状；有请求头时按 Gopeed HTTP ReqExtra 结构附带
+    let mut req_obj = serde_json::json!({ "url": url.clone() });
+    if !headers.is_empty() {
+        let mut h = headers.clone();
+        h.insert("Accept-Encoding".into(), "identity".into());
+        req_obj["extra"] = serde_json::json!({ "method": "GET", "header": h });
+    }
+    let resolve_body = serde_json::json!({
+        "req": req_obj,
+        "opts": { "path": dl_dir },
+    }).to_string();
+    let Some((st, rv)) = gopeed_api(ctx, "POST", "/api/v1/resolve", resolve_body.as_bytes()) else {
+        ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+        return json_err("502 Bad Gateway", "gopeed resolve failed", cors);
+    };
+    if st < 200 || st >= 300 || rv.get("code").and_then(|c| c.as_i64()) != Some(0) {
+        ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+        return json_err("502 Bad Gateway", "gopeed resolve error", cors);
+    }
+    let Some(rid) = rv.get("data").and_then(|d| d.get("id")).and_then(|i| i.as_str()).map(|s| s.to_string()) else {
+        return json_err("502 Bad Gateway", "gopeed resolve missing rid", cors);
+    };
+    let resolved_name = rv.get("data").and_then(|d| d.get("res")).and_then(|r| r.get("files"))
+        .and_then(|f| f.as_array()).and_then(|a| a.first())
+        .and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_string();
+    let name = if !req.name.trim().is_empty() {
+        crate::clean_outbox_field(req.name.trim())
+    } else if !resolved_name.is_empty() {
+        crate::clean_outbox_field(&resolved_name)
+    } else {
+        url.rsplit('/').next().unwrap_or("download").to_string()
+    };
+
+    let opts = serde_json::json!({ "path": dl_dir }).to_string();
+    let task_body = serde_json::json!({ "rid": rid, "opts": serde_json::from_str::<serde_json::Value>(&opts).unwrap_or(serde_json::json!({})) }).to_string();
+    let Some((st, cv)) = gopeed_api(ctx, "POST", "/api/v1/tasks", task_body.as_bytes()) else {
+        ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+        return json_err("502 Bad Gateway", "gopeed create task failed", cors);
+    };
+    if st < 200 || st >= 300 || cv.get("code").and_then(|c| c.as_i64()) != Some(0) {
+        ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+        return json_err("502 Bad Gateway", "gopeed create task error", cors);
+    }
+    let Some(task_id) = cv.get("data").and_then(|d| d.as_str()).map(|s| s.to_string()) else {
+        return json_err("502 Bad Gateway", "gopeed create task missing id", cors);
+    };
+    ctx.gopeed_api_ok.store(true, Ordering::Relaxed);
+
+    {
+        let mut store = ctx.lock_intents();
+        store.put(Intent {
+            task_id: task_id.clone(), name: name.clone(), url: url.clone(),
+            expected: String::new(), source: req.source.clone(),
+            repo: String::new(), tag: String::new(), asset_id: 0, size: req.size,
+            ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
+            kind: "generic".into(),
+        });
+        store.save(&ctx.intent_file);
+    }
+    log(&ctx.log_file, &format!(
+        "DISPATCH generic ok task_id={} source={} headers={}",
+        task_id, req.source, headers.len()
+    ));
+    json_ok(&serde_json::json!({"taskId": task_id, "name": name}), cors)
+}
+
 fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
+    if raw.len() > DISPATCH_BODY_MAX {
+        return json_err("413 Payload Too Large", "dispatch body too large", cors);
+    }
     let cfg = ctx.cfg();
     if !cfg.direct_mode || !cfg.token_configured() {
         return json_err("403 Forbidden", "direct mode disabled", cors);
@@ -462,6 +652,12 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
     let Ok(req) = serde_json::from_str::<DispatchRequest>(raw) else {
         return json_err("400 Bad Request", "invalid dispatch payload", cors);
     };
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if kind == "generic" {
+        return handle_dispatch_generic(ctx, &req, cors);
+    } else if !kind.is_empty() && kind != "github" {
+        return json_err("400 Bad Request", "unknown dispatch kind", cors);
+    }
     let url = req.url().trim();
     if !allowed_final_url(url, &ctx.mirror_hosts) {
         return json_err("400 Bad Request", "finalUrl host not allowlisted", cors);
@@ -522,6 +718,7 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
             expected: req.expected.to_ascii_lowercase(), source: req.source,
             repo: req.repo, tag: req.tag, asset_id: req.asset_id, size: req.size,
             ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
+            kind: "github".into(),
         });
         store.save(&ctx.intent_file);
     }
@@ -727,6 +924,7 @@ fn handle_status(ctx: &Context, cors: &str) -> Vec<u8> {
         "gopeedApiOk": ctx.gopeed_api_ok.load(Ordering::Relaxed),
         "latestVersion": latest,
         "updateAvailable": update_available,
+        "capabilities": ["dispatch-generic", "headers", "browsers", "update"],
     }), cors)
 }
 
@@ -936,6 +1134,19 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
     let exact = task_file_path(&task);
     if exact.as_deref() != Some(file_path.as_path()) {
         log(&ctx.log_file, &format!("DONE resolved renamed file {}", file_path.display()));
+    }
+
+    // 通用下载（非 GitHub）不做 SHA-256：大文件全量哈希开销高，也没有官方期望值可比对
+    if intent.kind == "generic" {
+        let mut store = ctx.lock_intents();
+        store.take(&task_id);
+        store.push_result(ResultEntry {
+            task_id: task_id.clone(), name: name.clone(), actual: String::new(),
+            state: "ok".into(), trust: "skipped".into(), ts: crate::now_ms(),
+        });
+        store.save(&ctx.intent_file);
+        log(&ctx.log_file, &format!("DONE generic (skip hash) {}", file_path.display()));
+        return "done-generic".into();
     }
 
     // SHA-256、回源 GitHub API 与通知都在锁外执行，多个下载同时完成互不阻塞
@@ -1370,6 +1581,174 @@ mod tests {
         assert!(r.contains("not allowlisted"));
     }
 
+    #[test]
+    fn generic_url_validation_blocks_private_and_non_https() {
+        assert!(validate_generic_url("https://example.com/a.zip").is_ok());
+        assert!(validate_generic_url("https://example.com:8443/a/b?x=1").is_ok());
+        assert!(validate_generic_url("https://8.8.8.8/a.bin").is_ok());
+        for bad in [
+            "http://example.com/a.zip",
+            "https://user:pass@example.com/a.zip",
+            "https://localhost/a.zip",
+            "https://foo.localhost/a.zip",
+            "https://printer.local/a.zip",
+            "https://127.0.0.1/a.zip",
+            "https://10.1.2.3/a.zip",
+            "https://172.20.1.1/a.zip",
+            "https://192.168.1.2/a.zip",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/a.zip",
+            "https://0.0.0.0/a.zip",
+            "https://[::1]/a.zip",
+            "https://[fe80::1]/a.zip",
+            "https://[fc00::1]/a.zip",
+            "https://intranet/a.zip",
+            "https://example.com/a b.zip",
+            "",
+        ] {
+            assert!(validate_generic_url(bad).is_err(), "should reject {}", bad);
+        }
+    }
+
+    #[test]
+    fn generic_headers_whitelist_and_limits() {
+        let mut raw = BTreeMap::new();
+        raw.insert("cookie".to_string(), "a=b".to_string());
+        raw.insert("Referer".to_string(), "https://example.com/".to_string());
+        raw.insert("User-Agent".to_string(), "MFL/1".to_string());
+        let ok = sanitize_generic_headers(&raw).unwrap();
+        assert_eq!(ok.get("Cookie").map(String::as_str), Some("a=b"));
+        assert_eq!(ok.get("Referer").map(String::as_str), Some("https://example.com/"));
+        assert_eq!(ok.get("User-Agent").map(String::as_str), Some("MFL/1"));
+
+        let mut bad = BTreeMap::new();
+        bad.insert("X-Evil".to_string(), "1".to_string());
+        assert_eq!(sanitize_generic_headers(&bad).unwrap_err(), "header not allowed");
+
+        let mut crlf = BTreeMap::new();
+        crlf.insert("Cookie".to_string(), "a=b\r\nX-Injected: 1".to_string());
+        assert_eq!(sanitize_generic_headers(&crlf).unwrap_err(), "invalid header value");
+
+        let mut many = BTreeMap::new();
+        for i in 0..20 { many.insert(format!("authorization{}", i), "x".to_string()); }
+        assert!(sanitize_generic_headers(&many).is_err());
+
+        let mut huge = BTreeMap::new();
+        huge.insert("Cookie".to_string(), "a".repeat(5000));
+        assert_eq!(sanitize_generic_headers(&huge).unwrap_err(), "invalid header value");
+    }
+
+    #[test]
+    fn http_generic_dispatch_rejects_bad_input_before_gopeed() {
+        let s = "s".repeat(32);
+        let send = |body: &str| {
+            let req = format!(
+                "POST /dispatch HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+                s, body.len(), body);
+            call(test_ctx(&s), &req)
+        };
+        let r = send(r#"{"kind":"generic","finalUrl":"http://example.com/a.zip"}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", r);
+        assert!(r.contains("must be https"), "{}", r);
+        let r = send(r#"{"kind":"generic","finalUrl":"https://192.168.1.10/a.zip"}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", r);
+        assert!(r.contains("private host"), "{}", r);
+        let r = send(r#"{"kind":"generic","finalUrl":"https://example.com/a.zip","headers":{"X-Evil":"1"}}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", r);
+        assert!(r.contains("header not allowed"), "{}", r);
+        let r = send(r#"{"kind":"bogus","finalUrl":"https://example.com/a.zip"}"#);
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", r);
+        assert!(r.contains("unknown dispatch kind"), "{}", r);
+    }
+
+    #[test]
+    fn status_exposes_generic_capabilities() {
+        let s = "s".repeat(32);
+        let r = call(test_ctx(&s), &format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-MFL-Client: {}\r\n\r\n", s));
+        assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+        assert!(r.contains("dispatch-generic"), "{}", r);
+        assert!(r.contains("capabilities"), "{}", r);
+    }
+
+    #[test]
+    fn generic_dispatch_sends_headers_to_gopeed() {
+        use std::io::{Read, Write};
+        let s = "s".repeat(32);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let gport = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cap2 = captured.clone();
+        let gh = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut data = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut bounds = None;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break; }
+                    data.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&data[..pos]).to_string();
+                        let cl = head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+                        }).unwrap_or(0);
+                        let total = pos + 4 + cl;
+                        if data.len() >= total { bounds = Some((pos + 4, total)); break; }
+                    }
+                }
+                let (bstart, bend) = bounds.unwrap_or((data.len(), data.len()));
+                let head = String::from_utf8_lossy(&data[..bstart]).to_string();
+                let path = head.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("").to_string();
+                let body = String::from_utf8_lossy(&data[bstart..bend.min(data.len())]).to_string();
+                let resp = if path.contains("/info") {
+                    r#"{"code":0,"data":{}}"#.to_string()
+                } else if path.contains("/resolve") {
+                    r#"{"code":0,"data":{"id":"rid1","res":{"files":[{"name":"file.zip","size":10}]}}}"#.to_string()
+                } else {
+                    r#"{"code":0,"data":"task-1"}"#.to_string()
+                };
+                cap2.lock().unwrap().push((path, body));
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+            }
+        });
+        let mut ctx = test_ctx(&s);
+        {
+            let mut c = Config::default();
+            c.client_secret = s.clone();
+            c.api_token = "test-token-12345".into();
+            c.gopeed_auto_launch = false;
+            c.gopeed_auto_exit = false;
+            c.gopeed_api_url = format!("http://127.0.0.1:{}", gport);
+            ctx.config = RwLock::new(c);
+        }
+        let body = r#"{"kind":"generic","finalUrl":"https://example.com/file.zip","name":"file.zip","headers":{"Cookie":"sid=1","Referer":"https://example.com/"},"source":"sniff"}"#;
+        let req = format!(
+            "POST /dispatch HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, body.len(), body);
+        let r = call(ctx, &req);
+        assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+        assert!(r.contains("task-1"), "{}", r);
+        gh.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        let paths: Vec<String> = reqs.iter().map(|x| x.0.clone()).collect();
+        assert!(paths.iter().any(|p| p.starts_with("/api/v1/info")), "{:?}", paths);
+        assert!(paths.iter().any(|p| p.starts_with("/api/v1/resolve")), "{:?}", paths);
+        assert!(paths.iter().any(|p| p.starts_with("/api/v1/tasks")), "{:?}", paths);
+        let resolve_body = &reqs.iter().find(|x| x.0.starts_with("/api/v1/resolve")).unwrap().1;
+        let v: serde_json::Value = serde_json::from_str(resolve_body).unwrap();
+        assert_eq!(v["req"]["url"], "https://example.com/file.zip");
+        assert_eq!(v["req"]["extra"]["header"]["Cookie"], "sid=1");
+        assert_eq!(v["req"]["extra"]["header"]["Referer"], "https://example.com/");
+        assert_eq!(v["req"]["extra"]["header"]["Accept-Encoding"], "identity");
+        let task_body = &reqs.iter().find(|x| x.0.starts_with("/api/v1/tasks")).unwrap().1;
+        let tv: serde_json::Value = serde_json::from_str(task_body).unwrap();
+        assert_eq!(tv["rid"], "rid1");
+    }
+
     fn event_json(event: &str, task_id: &str, name: &str, dir: &std::path::Path) -> String {
         serde_json::json!({
             "event": event,
@@ -1401,6 +1780,7 @@ mod tests {
             asset_id: 0,
             size: 0,
             ts: crate::now_ms(),
+            kind: String::new(),
         });
     }
 

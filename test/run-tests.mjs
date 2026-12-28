@@ -777,6 +777,79 @@ ok('校验页与弹窗复用 poll-outbox 返回的 hashState 并强制刷新直�
   readFileSync(join(ROOT, 'verify', 'verify.js'), 'utf8').includes('loadHistory(p && p.hashState)') &&
   readFileSync(join(ROOT, 'popup', 'popup.js'), 'utf8').includes("type: 'direct-status', force: true"));
 
+/* ---------------------- 13. 通用下载接管 / 嗅探 ---------------------- */
+
+group('13. 通用下载接管 / 嗅探');
+const hcMod = await import('../lib/header-cache.js');
+const ssMod = await import('../lib/sniff-store.js');
+const createHeaderCache = (hcMod.default || hcMod).createHeaderCache;
+const createSniffStore = (ssMod.default || ssMod).createSniffStore;
+const TK = over => Object.assign({ takeover: { mode: 'all-https', minBytes: 1024, excludeHosts: ['*.skip.test'], excludeExts: ['pdf'] } }, over || {});
+ok('接管：普通 https 下载允许', MFL.shouldTakeoverDownload({ url: 'https://example.com/a.zip', filename: 'a.zip', size: 5000 }, TK()).take);
+eq('接管：默认仅 GitHub 不接管', MFL.shouldTakeoverDownload({ url: 'https://example.com/a.zip', size: 5000 }, MFL.DEFAULT_SETTINGS).reason, 'mode');
+eq('接管：GitHub 主机排除', MFL.shouldTakeoverDownload({ url: 'https://github.com/a/b/releases/download/v1/x.zip', size: 5000 }, TK()).reason, 'github');
+eq('接管：镜像包装的 GitHub 链接排除', MFL.shouldTakeoverDownload({ url: 'https://ghfast.top/https://github.com/a/b/releases/download/v1/x.zip', size: 5000 }, TK()).reason, 'github');
+eq('接管：http 排除', MFL.shouldTakeoverDownload({ url: 'http://example.com/a.zip', size: 5000 }, TK()).reason, 'scheme');
+eq('接管：私网排除', MFL.shouldTakeoverDownload({ url: 'https://192.168.1.2/a.zip', size: 5000 }, TK()).reason, 'private-host');
+eq('接管：排除域名通配', MFL.shouldTakeoverDownload({ url: 'https://a.skip.test/x.zip', size: 5000 }, TK()).reason, 'excluded-host');
+eq('接管：排除扩展名', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.pdf', filename: 'a.pdf', size: 5000 }, TK()).reason, 'excluded-ext');
+eq('接管：小于阈值放行给浏览器', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.zip', size: 100 }, TK()).reason, 'too-small');
+eq('接管：未知大小仍接管', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.zip', size: -1 }, TK()).take, true);
+ok('私网判断：IPv6/回环/单标签', MFL.isPrivateHostLiteral('::1') && MFL.isPrivateHostLiteral('[fe80::1]') && MFL.isPrivateHostLiteral('intranet') && !MFL.isPrivateHostLiteral('8.8.8.8'));
+const respHdrs = [{ name: 'Content-Disposition', value: 'attachment; filename="report.bin"' }, { name: 'Content-Length', value: '2048' }];
+const rv = MFL.shouldTakeoverResponse({ url: 'https://dl.example.com/get', statusCode: 200, responseHeaders: respHdrs }, TK());
+ok('Firefox 附件响应识别', rv.take && rv.fileName === 'report.bin' && rv.size === 2048);
+ok('Firefox 普通 HTML 不接管', !MFL.shouldTakeoverResponse({ url: 'https://x.com/', statusCode: 200, responseHeaders: [{ name: 'content-type', value: 'text/html' }] }, TK()).take);
+const hdr = MFL.sanitizeDispatchHeaders({ cookie: 'a=b', Referer: 'https://r/', 'X-Evil': '1', Authorization: 'Bearer\r\nX' });
+ok('请求头白名单与换行清洗', hdr.Cookie === 'a=b' && hdr.Referer === 'https://r/' && !('X-Evil' in hdr) && hdr.Authorization === 'Bearer X');
+ok('嗅探分类：URL/MIME', MFL.classifySniffCandidate({ url: 'https://x.com/a/index.m3u8' }).type === 'hls' &&
+  MFL.sniffTypeFromMime('video/mp4') === 'video' && MFL.sniffTypeFromMime('application/vnd.apple.mpegurl') === 'hls' &&
+  !MFL.classifySniffCandidate({ url: 'http://x.com/a.mp4' }).ok && !MFL.classifySniffCandidate({ url: 'https://127.0.0.1/a.mp4' }).ok);
+
+const hc = createHeaderCache({ ttlMs: 1000, maxEntries: 3 });
+hc.put('r1', 'https://x.com/a.zip#frag', { cookie: 'c=1', referer: 'https://p/' }, 100);
+ok('HeaderCache：按 requestId 消费且一次有效', JSON.stringify(hc.peekByRequest('r1', 200)) === JSON.stringify({ cookie: 'c=1', referer: 'https://p/' }) &&
+  !!hc.consumeByRequest('r1', 300) && hc.consumeByRequest('r1', 400) === null);
+hc.put(undefined, 'https://x.com/b.zip', { cookie: 'c=2' }, 100);
+ok('HeaderCache：按 URL 消费', hc.takeByUrl('https://x.com/b.zip', 500).cookie === 'c=2' && hc.takeByUrl('https://x.com/b.zip', 600) === null);
+hc.put('r2', 'https://x.com/c.zip', { cookie: 'c=3' }, 100);
+ok('HeaderCache：过期失效', hc.takeByUrl('https://x.com/c.zip', 2000) === null);
+
+const ss = createSniffStore({ maxPerTab: 2, ttlMs: 1000 });
+const c1 = ss.add({ url: 'https://v.example.com/a.mp4', tabId: 7, kind: 'video', from: 'net' }, 100);
+const c1b = ss.add({ url: 'https://v.example.com/a.mp4#x', tabId: 7, kind: 'video', mime: 'video/mp4', size: 999, from: 'net' }, 150);
+ok('SniffStore：同 URL 合并去重', c1b.added === false && ss.list(7, 160).length === 1 && ss.list(7, 160)[0].size === 999);
+ss.add({ url: 'https://v.example.com/b.m3u8', tabId: 7, kind: 'hls' }, 170);
+ss.add({ url: 'https://v.example.com/c.zip', tabId: 7, kind: 'archive' }, 180);
+ok('SniffStore：单页上限淘汰最旧', ss.list(7, 190).length === 2 && !ss.list(7, 190).some(x => x.url.endsWith('a.mp4')));
+ok('SniffStore：TTL 过期', ss.list(7, 5000).length === 0);
+const ss2 = createSniffStore({ maxPerTab: 5, ttlMs: 10000 });
+ss2.add({ url: 'https://v.example.com/z.zip', tabId: 3, kind: 'archive' }, 100);
+const snap = ss2.serialize(150);
+const ss3 = createSniffStore({ maxPerTab: 5, ttlMs: 10000 });
+ss3.hydrate(snap, 200);
+ok('SniffStore：serialize/hydrate 往返', ss3.list(3, 300).length === 1 && ss3.list(3, 300)[0].url === 'https://v.example.com/z.zip');
+ok('SniffStore：清理标签页', ss3.clearTab(3) === 1 && ss3.list(3, 300).length === 0);
+
+const optSrcNew = readFileSync(join(ROOT, 'options', 'options.js'), 'utf8');
+const optHtmlNew = readFileSync(join(ROOT, 'options', 'options.html'), 'utf8');
+ok('设置页不再编辑 exe 配置（无保存/探测/令牌输入）', !optSrcNew.includes("svcRequest('POST'") && !optHtmlNew.includes('svcSave') &&
+  !optHtmlNew.includes('svcGopeedPath') && !optHtmlNew.includes('svcApiToken'));
+ok('设置页提供下载接管与嗅探设置', optHtmlNew.includes('takeoverMode') && optHtmlNew.includes('sniffEnabled') &&
+  optHtmlNew.includes('ctxMenuEnabled') && optSrcNew.includes('ext.permissions.request(req)'));
+ok('后台：generic dispatch 与能力检测', bgSrc.includes("kind: 'generic'") && bgSrc.includes("caps.indexOf('dispatch-generic')") &&
+  bgSrc.includes('WR.onBeforeSendHeaders.addListener'));
+ok('后台：Chrome downloads 接管、右键菜单与嗅探', bgSrc.includes('function takeoverDownloadById') &&
+  bgSrc.includes("'mfl-download'") && bgSrc.includes('function syncSniffScripts') && bgSrc.includes("'sniff-candidate'"));
+const mfNow = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
+ok('manifest：contextMenus/scripting/web_accessible/新模块', mfNow.permissions.includes('contextMenus') &&
+  mfNow.optional_permissions.includes('scripting') && Array.isArray(mfNow.web_accessible_resources) &&
+  mfNow.background.scripts.includes('lib/header-cache.js') && mfNow.background.scripts.includes('lib/sniff-store.js'));
+ok('构建脚本：复制 inject 目录并为 Firefox 添加 webRequestBlocking', readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes("'inject'") &&
+  readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes('webRequestBlocking'));
+ok('嗅探脚本存在且白名单放行 sniff-candidate', existsSync(join(ROOT, 'inject', 'sniff-main.js')) &&
+  existsSync(join(ROOT, 'content', 'sniff-bridge.js')) && bgSrc.includes("'sniff-candidate'"));
+
 /* -------------------------------- 汇总 -------------------------------- */
 
 console.log('\n' + '─'.repeat(52));

@@ -209,5 +209,8 @@
   },
   "tipNotPermitted": {
     "message": "Jumping works without this permission, but without speed tests the extension always uses the first mirror in the list — if that one is down, downloads fail"
+  },
+  "ctxDownload": {
+    "message": "Download with Mirror Fastlane (Gopeed)"
   }
 }

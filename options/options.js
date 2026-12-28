@@ -66,6 +66,9 @@ const TOAST_EN = {
   '已刷新本机服务配置': 'Local service config refreshed',
   '已探测到 Gopeed 路径，点「保存本机服务配置」生效': 'Gopeed path detected — click Save to apply',
   '已自动获取本机服务密钥': 'Local service secret fetched automatically',
+  '下载接管设置已保存': 'Download takeover settings saved',
+  '未获得所需权限，下载接管/资源嗅探未开启': 'Permission denied: download takeover / resource sniffing stays off',
+  '已刷新本机服务状态': 'Local service status refreshed',
   '未获取到密钥：请先双击 release exe 完成安装，或检查本机服务': 'Could not fetch secret: run the release exe once or check the local service',
   '未自动发现 gopeed.exe：请手动填写完整路径，或点 exe 配置窗口的「浏览…」': 'gopeed.exe not auto-detected: enter its full path, or use Browse in the exe settings window',
   '已是最新版本': 'Already up to date',
@@ -511,7 +514,7 @@ $('saveClientSecret').addEventListener('click', async () => {
   const r = await send('set-client-secret', { secret });
   if (r && r.ok === false) return toast('密钥长度至少 16 位');
   await refresh();
-  loadServiceConfig();
+  loadServiceStatus();
   toast(r && r.ready ? '密钥已保存，本机服务已就绪' : '密钥已保存，但本机服务未就绪（检查安装与 Gopeed 配置）');
 });
 
@@ -522,20 +525,12 @@ $('autoSecret').addEventListener('click', async () => {
     return;
   }
   await refresh();
-  loadServiceConfig();
+  loadServiceStatus();
   toast(r.ready ? '已自动获取本机服务密钥' : '已自动获取密钥，但本机服务尚未就绪（检查 Gopeed 配置）');
 });
 
-/* --------------------- 本机服务配置（/config，与 exe 共用 config.json） --------------------- */
-const SVC_ERR = {
-  'gopeed-path-not-found': 'Gopeed 路径不存在，请检查文件是否存在',
-  'download-dir-not-found': '下载目录不存在',
-  'invalid-gopeed-api-url': 'Gopeed API 地址应为 http://127.0.0.1:端口',
-  'invalid-api-token': 'Gopeed API 令牌格式不正确（8-512 位、不能含空格）',
-  'invalid client secret': '本机服务密钥不匹配',
-};
-
-async function svcRequest(method, path, body) {
+/* --------------------------- 本机服务状态（只读） --------------------------- */
+async function svcGet(path) {
   let base = 'http://127.0.0.1:19317';
   let secret = '';
   try {
@@ -543,14 +538,12 @@ async function svcRequest(method, path, body) {
     if (o.directHost) base = o.directHost;
     secret = String(o.clientSecret || '');
   } catch {}
-  const headers = { 'X-MFL-Client': secret };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 5000);
   try {
     const r = await fetch(base + path, {
-      method, headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      method: 'GET',
+      headers: { 'X-MFL-Client': secret },
       signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
     });
     clearTimeout(timer);
@@ -563,26 +556,13 @@ async function svcRequest(method, path, body) {
   }
 }
 
-function fillServiceForm(v) {
-  if (!v) return;
-  $('svcGopeedPath').value = v.gopeedPath || '';
-  $('svcAutoLaunch').checked = !!v.gopeedAutoLaunch;
-  $('svcAutoExit').checked = !!v.gopeedAutoExit;
-  $('svcStartupToast').checked = !!v.startupToast;
-  $('svcDownloadDir').value = v.downloadDir || '';
-  $('svcGopeedApiUrl').value = v.gopeedApiUrl || '';
-  $('svcTokenHint').textContent = v.apiTokenConfigured
-    ? '已自动配置（只写不读；留空表示不修改）'
-    : '未配置：保存/重启服务时会自动生成并写入 Gopeed';
-}
-
-async function loadServiceConfig(showToast) {
-  const r = await svcRequest('GET', '/config');
+async function loadServiceStatus(showToast) {
+  const r = await svcGet('/config');
   if (r.ok && r.data) {
-    fillServiceForm(r.data);
-    const g = r.data.gopeedResolved ? ('已找到 Gopeed：' + r.data.gopeedResolved) : '未找到 gopeed.exe（请在下方填写路径或点「自动探测」后保存）';
-    $('svcStatus').textContent = '已连接 · ' + (r.data.ready ? '服务就绪' : '服务未就绪（缺少令牌或密钥）') + ' · ' + g;
-    if (showToast) toast('已刷新本机服务配置');
+    const d = r.data;
+    const g = d.gopeedResolved ? ('Gopeed：' + d.gopeedResolved) : '未找到 gopeed.exe（请在 exe 设置窗口配置）';
+    $('svcStatus').textContent = '已连接 · ' + (d.ready ? '服务就绪' : '服务未就绪（请检查 exe 设置窗口与 Gopeed）') + ' · ' + g;
+    if (showToast) toast('已刷新本机服务状态');
     return;
   }
   if (r.status === 401) {
@@ -593,51 +573,90 @@ async function loadServiceConfig(showToast) {
   if (showToast) toast(r.status === 401 ? '本机服务密钥不匹配' : '无法连接本机服务');
 }
 
-$('svcReload').addEventListener('click', () => loadServiceConfig(true));
+$('svcReload').addEventListener('click', () => loadServiceStatus(true));
 
-$('svcProbe').addEventListener('click', async () => {
-  const r = await svcRequest('GET', '/config');
-  if (!r.ok || !r.data) {
-    toast(r.status === 401 ? '本机服务密钥不匹配' : '无法连接本机服务');
-    return;
-  }
-  fillServiceForm(r.data);
-  if (r.data.gopeedDetected) {
-    $('svcGopeedPath').value = r.data.gopeedDetected;
-    toast('已探测到 Gopeed 路径，点「保存本机服务配置」生效');
-  } else {
-    toast('未自动发现 gopeed.exe：请手动填写完整路径，或点 exe 配置窗口的「浏览…」');
-  }
-});
+/* ---------------------- 下载接管与资源嗅探设置 ---------------------- */
+function renderTakeoverForm() {
+  const s = (state && state.settings) || {};
+  const t = s.takeover || {};
+  $('takeoverMode').value = t.mode || 'github-only';
+  $('takeoverMinKb').value = String(Math.max(0, Math.round((Number(t.minBytes) || 262144) / 1024)));
+  $('takeoverExcludeHosts').value = Array.isArray(t.excludeHosts) ? t.excludeHosts.join('\n') : '';
+  $('takeoverExcludeExts').value = Array.isArray(t.excludeExts) ? t.excludeExts.join(', ') : '';
+  $('ctxMenuEnabled').checked = !(s.contextMenu && s.contextMenu.enabled === false);
+  $('sniffEnabled').checked = !!(s.sniff && s.sniff.enabled);
+}
 
-$('svcSave').addEventListener('click', async () => {
-  const payload = {
-    gopeedPath: $('svcGopeedPath').value.trim(),
-    gopeedAutoLaunch: !!$('svcAutoLaunch').checked,
-    gopeedAutoExit: !!$('svcAutoExit').checked,
-    startupToast: !!$('svcStartupToast').checked,
-    downloadDir: $('svcDownloadDir').value.trim(),
-    gopeedApiUrl: $('svcGopeedApiUrl').value.trim(),
+function parseHostLines(v) {
+  return String(v || '').split(/[\n,;]+/).map(x => x.trim().toLowerCase())
+    .map(x => x.replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+    .filter(x => x && x.length <= 200)
+    .slice(0, 100);
+}
+
+function parseExtList(v) {
+  return String(v || '').split(/[\s,;]+/).map(x => x.trim().replace(/^\./, '').toLowerCase())
+    .filter(x => /^[a-z0-9]{1,10}$/.test(x))
+    .slice(0, 60);
+}
+
+async function ensureTakeoverPermissions(mode, sniffOn) {
+  const perms = new Set();
+  const origins = [];
+  if (mode === 'all-https') {
+    perms.add('webRequest');
+    origins.push('https://*/*');
+  }
+  if (sniffOn) {
+    perms.add('webRequest');
+    perms.add('scripting');
+    origins.push('https://*/*');
+  }
+  if (!perms.size) return true;
+  try {
+    const opt = (ext.runtime.getManifest().optional_permissions) || [];
+    if (mode === 'all-https' && opt.indexOf('webRequestBlocking') >= 0) perms.add('webRequestBlocking');
+  } catch {}
+  const req = { permissions: Array.from(perms) };
+  if (origins.length) req.origins = Array.from(new Set(origins));
+  try {
+    const ok = await ext.permissions.request(req);
+    dbg('perm', '下载接管/嗅探权限申请', { req, ok });
+    return !!ok;
+  } catch (e) {
+    dbg('perm', '下载接管/嗅探权限申请异常', String(e && e.message ? e.message : e));
+    return false;
+  }
+}
+
+$('saveTakeover').addEventListener('click', async () => {
+  const prev = (state && state.settings) || {};
+  const mode = $('takeoverMode').value;
+  const sniffOn = !!$('sniffEnabled').checked;
+  if (mode === 'all-https' || sniffOn) {
+    const ok = await ensureTakeoverPermissions(mode, sniffOn);
+    if (!ok) {
+      toast('未获得所需权限，下载接管/资源嗅探未开启');
+      renderTakeoverForm();
+      return;
+    }
+  }
+  const minKb = Number($('takeoverMinKb').value);
+  const patch = {
+    takeover: Object.assign({}, prev.takeover || {}, {
+      mode: mode,
+      minBytes: Number.isFinite(minKb) && minKb >= 0 ? Math.round(minKb * 1024) : 262144,
+      excludeHosts: parseHostLines($('takeoverExcludeHosts').value),
+      excludeExts: parseExtList($('takeoverExcludeExts').value),
+    }),
+    contextMenu: Object.assign({}, prev.contextMenu || {}, { enabled: !!$('ctxMenuEnabled').checked }),
+    sniff: Object.assign({}, prev.sniff || {}, { enabled: sniffOn }),
   };
-  const tok = $('svcApiToken').value.trim();
-  if (tok) payload.apiToken = tok;
-  const r = await svcRequest('POST', '/config', payload);
-  if (r.ok && r.data) {
-    $('svcApiToken').value = '';
-    fillServiceForm(r.data);
-    const g = r.data.gopeedResolved ? ('已找到 Gopeed：' + r.data.gopeedResolved) : '未找到 gopeed.exe（请检查路径后再保存）';
-    $('svcStatus').textContent = '已连接 · ' + (r.data.ready ? '服务就绪' : '服务未就绪（缺少令牌或密钥）') + ' · ' + g;
-    toast('本机服务配置已保存并立即生效');
-    return;
-  }
-  if (r.status === 400) {
-    const code = r.data && r.data.error;
-    toast('保存失败：' + (SVC_ERR[code] || code || '参数错误'));
-  } else if (r.status === 401) {
-    toast('本机服务密钥不匹配，请检查上方密钥');
-  } else {
-    toast('无法连接本机服务，请确认服务已运行');
-  }
+  const r = await send('save-settings', { patch });
+  if (r && r.ok === false) { toast('保存失败：' + (r.error || '参数错误')); return; }
+  await refresh();
+  renderTakeoverForm();
+  toast('下载接管设置已保存' + (sniffOn ? '；刷新页面后开始嗅探' : ''));
 });
 
 /* ------------------------------ 版本与更新 ------------------------------ */
@@ -1296,9 +1315,10 @@ try {
 
 applyI18n();
 refresh().then(async () => {
+  try { renderTakeoverForm(); } catch (e) { dbg('ui', '渲染下载接管设置失败', String(e && e.message ? e.message : e)); }
   // 每次打开设置页都按浏览器的真实权限校正一次：
   // 修掉历史版本留下的「存储里说已授权、其实浏览器没给权限」——那种行会显示「未测速」但测不了
   try { await send('refresh-permissions'); } catch (e) { dbg('ui', '权限校正失败', String(e && e.message ? e.message : e)); }
-  loadServiceConfig();   // 异步读取本机服务 /config，不阻塞页面
+  loadServiceStatus();   // 异步读取本机服务 /config，不阻塞页面
   loadUpdateInfo(false, true);   // 读取缓存的更新报告；超过 6 小时或从未检查过才联网
 });
