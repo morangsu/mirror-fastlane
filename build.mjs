@@ -15,7 +15,7 @@ const ROOT = dirname(fileURLToPath(import.meta.url));
 const DIST = join(ROOT, 'dist');
 const IS_MAIN = process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 
-const COPY_DIRS = ['lib', 'content', 'inject', 'options', 'popup', 'verify', 'data', 'icons', '_locales'];
+const COPY_DIRS = ['lib', 'content', 'options', 'popup', 'verify', 'data', 'icons', '_locales'];
 const COPY_FILES = ['background.js'];
 
 // 正式包里的调试模块替身：接口与 lib/debug-log.js 完全一致，但所有方法都是空操作。

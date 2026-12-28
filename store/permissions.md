@@ -42,7 +42,9 @@ The default "on-demand" mode uses no timers at all.
 ```
 Used only to observe download lifecycle events (`downloads.onChanged`).
 
-The extension never reads, lists, moves or deletes the user's downloads. An interrupted download (excluding user cancellation / browser shutdown) lowers that mirror's health score so the next request goes to a different mirror. No download content is ever read, and no task file is written to the download directory: GitHub downloads are handed directly to the user-installed local companion service over loopback, which creates the download in Gopeed and verifies its SHA-256.
+By default the extension only observes download lifecycle events (an interrupted download, excluding user cancellation / browser shutdown, lowers that mirror's health score). GitHub downloads are handed directly to the user-installed local companion service over loopback, which creates the download in Gopeed and verifies its SHA-256; no task file is written to the download directory and download content is never read.
+
+When the user explicitly enables the optional "All HTTPS sites" download takeover (off by default; requires separate optional permissions), the extension also pauses a new browser download, sends its URL/headers to the local companion service (127.0.0.1:19317) so Gopeed can download it, and then cancels and erases that browser download item; if the local service is unavailable or returns an error, the download is resumed in the browser instead. GitHub downloads continue to use the existing mirror + hash verification flow and are not taken over by this path.
 ```
 
 （约 500 字符）
@@ -101,12 +103,6 @@ The only remote data is an optional mirror list, which is parsed as JSON with a 
 
 以下权限均为**可选、默认不申请**；仅当用户在设置页主动选择「所有 https 网站下载」或开启「资源嗅探」时，才在点击手势中请求。拒绝不影响 GitHub 镜像、哈希校验等原有功能。
 
-### downloads（原权限用途扩展）
-
-```
-Used to observe download lifecycle events as before. When the user explicitly enables "All HTTPS sites" download takeover, the extension also pauses a new browser download, hands its URL/headers to the user-installed local companion service (127.0.0.1:19317) so Gopeed can download it, and then cancels and erases that browser download item; if the local service is unavailable or returns an error, the download is resumed in the browser instead. GitHub downloads continue to use the existing mirror + hash verification flow and are not taken over by this path. The extension never reads download contents.
-```
-
 ### contextMenus
 
 ```
@@ -117,8 +113,8 @@ Adds one context-menu item ("Download with Mirror Fastlane (Gopeed)") on links, 
 
 ```
 Requested only from a user click when the user enables download takeover for all HTTPS sites or enables resource sniffing:
-- webRequest: observe request headers (Cookie/Referer/Authorization/User-Agent/Accept/Accept-Language/Origin) for the download being taken over and for media requests discovered by sniffing, and observe media/archive response MIME/size; on Firefox, blocking onHeadersReceived is used only to detect Content-Disposition: attachment downloads and cancel them once they are handed to the local service.
-- scripting: dynamically register a small page bridge and a MAIN-world hook on https pages only while sniffing is enabled (to list media URLs for the user to choose); both are unregistered when sniffing is turned off.
+- webRequest: observe request headers (Cookie/Referer/Authorization/User-Agent/Accept/Accept-Language; Origin is not forwarded) for the download being taken over and for media requests discovered by sniffing, and observe media/archive response MIME/size; on Firefox, blocking onHeadersReceived is used only to detect Content-Disposition: attachment downloads and cancel them once they are handed to the local service.
+- scripting: dynamically register a small isolated-world bridge script on https pages only while sniffing is enabled (it scans the page DOM / performance entries for media URLs for the user to choose; no page-world script is injected and page JavaScript is not modified); it is unregistered when sniffing is turned off or permission is revoked.
 - https://*/* (optional host permission): needed to read or intercept the requests above on sites other than GitHub. No request is made to any remote server by the extension for these features; data goes only to 127.0.0.1:19317. Captured headers are kept in memory for at most 60 seconds and consumed once.
 ```
 

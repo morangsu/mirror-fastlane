@@ -60,10 +60,8 @@ const TOAST_EN = {
   'raw 加速没有开启': 'Raw acceleration was not enabled',
   '已开启 raw 加速：按 raw 自身延迟选前 5 个镜像分片': 'Raw acceleration on: top 5 mirrors by raw latency',
   '已重建 0 条规则': 'Rebuilt 0 rules',
-  '本机服务配置已保存并立即生效': 'Local service config saved and applied',
   '本机服务密钥不匹配': 'Local service secret does not match',
   '无法连接本机服务': 'Cannot reach the local service',
-  '已刷新本机服务配置': 'Local service config refreshed',
   '已探测到 Gopeed 路径，点「保存本机服务配置」生效': 'Gopeed path detected — click Save to apply',
   '已自动获取本机服务密钥': 'Local service secret fetched automatically',
   '下载接管设置已保存': 'Download takeover settings saved',
@@ -580,7 +578,8 @@ function renderTakeoverForm() {
   const s = (state && state.settings) || {};
   const t = s.takeover || {};
   $('takeoverMode').value = t.mode || 'github-only';
-  $('takeoverMinKb').value = String(Math.max(0, Math.round((Number(t.minBytes) || 262144) / 1024)));
+  const minB = Number(t.minBytes);
+  $('takeoverMinKb').value = String(Math.max(0, Math.round((Number.isFinite(minB) ? minB : 262144) / 1024)));
   $('takeoverExcludeHosts').value = Array.isArray(t.excludeHosts) ? t.excludeHosts.join('\n') : '';
   $('takeoverExcludeExts').value = Array.isArray(t.excludeExts) ? t.excludeExts.join(', ') : '';
   $('ctxMenuEnabled').checked = !(s.contextMenu && s.contextMenu.enabled === false);

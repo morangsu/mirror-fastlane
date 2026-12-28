@@ -1649,6 +1649,8 @@ const handlers = {
   /* ------------------------- 通用下载接管 / 嗅探 ------------------------- */
 
   'sniff-candidate': async (msg, sender) => {
+    const s = cachedSettings || await loadSettingsCached();
+    if (!s || !(s.sniff && s.sniff.enabled)) return { ok: false, reason: 'sniff-disabled' };
     const tabId = (sender && sender.tab && sender.tab.id !== undefined) ? sender.tab.id : (msg && msg.tabId);
     if (tabId === undefined || tabId === null) return { ok: false };
     const r = await addSniffCandidate(Object.assign({}, msg || {}, { tabId: tabId }));
@@ -2091,11 +2093,43 @@ if (ext.downloads && ext.downloads.onChanged) {
 
 /* ====================== 通用下载接管与资源嗅探 ====================== */
 
-// 设置内存快照：webRequest 监听器是同步回调，不能每次 await storage 读取
+// 设置内存快照 + 冷启动共享加载 Promise：SW 被回收后第一次事件可能早于 bootstrap 完成，
+// 事件回调必须能 await 设置而不是看到 null 就放弃。
 let cachedSettings = null;
-const headerCache = MFLHeaderCache.createHeaderCache({ ttlMs: 60000, maxEntries: 80 });
+let settingsLoading = null;
+let settingsEpoch = 0;
+function setCachedSettings(s) {
+  cachedSettings = s || null;
+  settingsEpoch++;
+  settingsLoading = s ? Promise.resolve(s) : null;
+}
+function loadSettingsCached() {
+  if (cachedSettings) return Promise.resolve(cachedSettings);
+  if (!settingsLoading) {
+    const ep = settingsEpoch;
+    settingsLoading = getSettings().then(s => {
+      settingsLoading = null;
+      if (ep === settingsEpoch) cachedSettings = s;
+      return s;
+    }, e => {
+      settingsLoading = null;
+      throw e;
+    });
+  }
+  return settingsLoading;
+}
+function withSettings(fn) {
+  if (cachedSettings) {
+    try { fn(cachedSettings); } catch { /* ignore */ }
+    return;
+  }
+  loadSettingsCached().then(fn).catch(() => {});
+}
+const headerCache = MFLHeaderCache.createHeaderCache({ ttlMs: 60000, maxEntries: 160 });
 const sniffStore = MFLSniffStore.createSniffStore({ maxPerTab: 50, ttlMs: 30 * 60 * 1000 });
 const SNIFF_SESSION_KEY = 'mflSniffCandidates';
+const CTX_MENU_SESSION_KEY = 'mflContextMenuState';
+const SNIFF_BRIDGE_ID = 'mfl-sniff-bridge';
 const ownDownloadIds = new Set();
 const recentDispatches = new Map();
 const sniffSeen = new Map();
@@ -2105,8 +2139,8 @@ let sniffHydratePromise = null;
 let sniffScriptsState = 'unknown';
 let contextMenuWanted = null;
 let takeoverWatchersOn = false;
-let firefoxBlockingTried = false;
-const IS_GECKO = (typeof browser !== 'undefined' && !!browser.runtime);
+let firefoxBlockingHandler = null;
+const IS_GECKO = (typeof navigator !== 'undefined' && /Firefox\//i.test(navigator.userAgent || ''));
 const SNIFF_NET_TYPES = ['media', 'xmlhttprequest', 'object', 'other'];
 
 function baseNameOf(p) {
@@ -2140,12 +2174,13 @@ async function notifyUser(title, body) {
     if (!ext.notifications || !ext.notifications.create) return;
     const can = await ext.permissions.contains({ permissions: ['notifications'] });
     if (!can) return;
-    ext.notifications.create('mfl-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), {
+    const p = ext.notifications.create('mfl-' + Date.now() + '-' + Math.random().toString(36).slice(2, 7), {
       type: 'basic',
       iconUrl: ext.runtime.getURL('icons/icon48.png'),
       title: '镜像快车道 · ' + title,
       message: String(body || '').slice(0, 200),
     });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
   } catch { /* ignore */ }
 }
 
@@ -2208,7 +2243,8 @@ async function takeoverDownloadById(id) {
     item = arr && arr[0];
   } catch { return; }
   if (!item) return;
-  const settings = cachedSettings || await getSettings();
+  const settings = cachedSettings || await loadSettingsCached();
+  if (!settings) return;
   if (!(await isActiveNow(settings))) return;
   const url = String(item.finalUrl || item.url || '');
   const name = baseNameOf(item.filename) || MFL.fileNameFromUrl(url);
@@ -2254,8 +2290,7 @@ if (ext.downloads && ext.downloads.onCreated) {
   ext.downloads.onCreated.addListener(item => {
     if (!item || item.id === undefined) return;
     if (ownDownloadIds.has(item.id)) return;
-    const s = cachedSettings;
-    if (!s || !(s.takeover && s.takeover.mode === 'all-https')) return;
+    // 不依赖内存快照：SW 冷启动时交给 takeoverDownloadById 内部 await 设置
     takeoverDownloadById(item.id).catch(e => dbg('takeover', 'downloads 接管异常', String(e && e.message ? e.message : e)));
   });
 }
@@ -2278,42 +2313,36 @@ function normalizeEventHeaders(list) {
     if (!h || !h.name) continue;
     const k = String(h.name).toLowerCase();
     if (k === 'cookie' || k === 'referer' || k === 'authorization' || k === 'user-agent' ||
-        k === 'accept' || k === 'accept-language' || k === 'origin') {
+        k === 'accept' || k === 'accept-language') {
       if (!(k in out)) out[k] = String(h.value === undefined ? '' : h.value);
     }
   }
   return out;
 }
 
-function lowerResponseHeaders(list) {
-  const out = {};
-  if (!Array.isArray(list)) return out;
-  for (const h of list) {
-    if (!h || !h.name) continue;
-    out[String(h.name).toLowerCase()] = String(h.value === undefined ? '' : h.value);
-  }
-  return out;
-}
-
-/** Firefox：阻塞式 onHeadersReceived；成功交给 Gopeed 时取消浏览器下载，失败放行 */
+/** Firefox：阻塞式 onHeadersReceived；成功交给 Gopeed 时取消浏览器下载，失败放行（支持返回 Promise） */
 function firefoxOnHeaders(details) {
-  const settings = cachedSettings;
-  if (!settings || !(settings.takeover && settings.takeover.mode === 'all-https')) return {};
-  const v = MFL.shouldTakeoverResponse(details, settings);
-  if (!v.take) return {};
-  if (!claimDispatch(details.url)) return {};
-  const headers = headerCache.consumeByRequest(details.requestId) || headerCache.takeByUrl(details.url) || {};
-  if (!headers.referer && !headers.Referer && details.originUrl && /^https:\/\//i.test(details.originUrl)) {
-    headers.Referer = details.originUrl;
-  }
-  return dispatchGeneric({
-    url: details.url,
-    name: v.fileName,
-    size: v.size > 0 ? v.size : 0,
-    referer: details.originUrl || '',
-    headers: headers,
-    source: 'webrequest',
-  }).then(r => ((r && r.ok) ? { cancel: true } : {})).catch(() => ({}));
+  return (async () => {
+    const settings = cachedSettings || await loadSettingsCached();
+    if (!settings) return {};
+    if (!(await isActiveNow(settings))) return {};
+    const v = MFL.shouldTakeoverResponse(details, settings);
+    if (!v.take) return {};
+    if (!claimDispatch(details.url)) return {};
+    const headers = headerCache.consumeByRequest(details.requestId) || headerCache.takeByUrl(details.url) || {};
+    if (!headers.referer && !headers.Referer && details.originUrl && details.originUrl.startsWith("https://")) {
+      headers.Referer = details.originUrl;
+    }
+    const r = await dispatchGeneric({
+      url: details.url,
+      name: v.fileName,
+      size: v.size > 0 ? v.size : 0,
+      referer: details.originUrl || "",
+      headers: headers,
+      source: "webrequest",
+    });
+    return (r && r.ok) ? { cancel: true } : {};
+  })().catch(() => ({}));
 }
 
 function ensureTakeoverWatchers() {
@@ -2322,16 +2351,22 @@ function ensureTakeoverWatchers() {
   if (!takeoverWatchersOn && WR.onBeforeSendHeaders) {
     const captureTypes = ['main_frame'].concat(SNIFF_NET_TYPES);
     const onSend = details => {
-      const s = cachedSettings;
-      if (!s) return;
-      const sniffOn = !!(s.sniff && s.sniff.enabled);
-      const allHttps = !!(s.takeover && s.takeover.mode === 'all-https');
-      if (!sniffOn && !allHttps) return;
       const isMain = details.type === 'main_frame';
-      if (isMain && !allHttps) return;
-      if (!isMain && !(sniffOn && sniffableRequestUrl(details.url))) return;
       const h = normalizeEventHeaders(details.requestHeaders);
-      if (Object.keys(h).length) headerCache.put(details.requestId, details.url, h);
+      if (!Object.keys(h).length) return;
+      withSettings(s => {
+        const sniffOn = !!(s.sniff && s.sniff.enabled);
+        const allHttps = !!(s.takeover && s.takeover.mode === 'all-https');
+        if (!sniffOn && !allHttps) return;
+        if (isMain) {
+          if (!allHttps) return;
+        } else if (!sniffOn) {
+          return;
+        }
+        // 嗅探开启时记录全部网络型候选请求（含 MIME 才识别出的无扩展名资源），
+        // 只在内存保存 60 秒、上限 160 条，并在 /dispatch 时按 URL 消费一次。
+        headerCache.put(details.requestId, details.url, h);
+      });
     };
     let sendOk = false;
     if (IS_GECKO) {
@@ -2353,40 +2388,52 @@ function ensureTakeoverWatchers() {
 
     if (WR.onBeforeRequest) {
       WR.onBeforeRequest.addListener(details => {
-        const s = cachedSettings;
-        if (!s || !(s.sniff && s.sniff.enabled)) return;
         if (details.tabId === undefined || details.tabId < 0) return;
         if (!sniffableRequestUrl(details.url) || sniffSeenRecently(details.url)) return;
-        addSniffCandidate({ url: details.url, tabId: details.tabId, from: 'net' }).catch(() => {});
+        withSettings(s => {
+          if (!s.sniff || !s.sniff.enabled) return;
+          addSniffCandidate({ url: details.url, tabId: details.tabId, from: 'net' }).catch(() => {});
+        });
       }, { urls: ['https://*/*'], types: SNIFF_NET_TYPES });
     }
 
     if (WR.onHeadersReceived) {
       WR.onHeadersReceived.addListener(details => {
-        const s = cachedSettings;
-        if (!s || !(s.sniff && s.sniff.enabled)) return;
         if (details.tabId === undefined || details.tabId < 0) return;
-        const h = lowerResponseHeaders(details.responseHeaders);
-        const mime = String(h['content-type'] || '').split(';')[0].trim().toLowerCase();
-        if (mime === 'video/mp2t' || mime === 'video/iso.segment') return;
-        const kind = MFL.sniffTypeFromMime(mime) || MFL.sniffTypeFromUrl(details.url);
-        if (!kind) return;
-        if (sniffSeenRecently(details.url + '|mime')) return;
-        const cd = MFL.parseContentDisposition(h['content-disposition'] || '');
-        const size = Number(h['content-length'] || -1);
-        addSniffCandidate({
-          url: details.url, tabId: details.tabId, kind: kind, mime: mime,
-          size: size > 0 ? size : -1, fileName: cd, from: 'net',
-        }).catch(() => {});
+        withSettings(s => {
+          if (!s.sniff || !s.sniff.enabled) return;
+          const h = MFL.headersToLowerMap(details.responseHeaders);
+          const mime = String(h['content-type'] || '').split(';')[0].trim().toLowerCase();
+          if (mime === 'video/mp2t' || mime === 'video/iso.segment') return;
+          // 分片请求（Content-Range）不作为候选，避免把分段挤出真正的媒体主文件
+          if (h['content-range']) return;
+          const ext = MFL.extOfUrl(details.url);
+          if (ext === 'm4s' || ext === 'ts' || ext === 'm4f' || ext === 'm4i') return;
+          const kind = MFL.sniffTypeFromMime(mime) || MFL.sniffTypeFromUrl(details.url);
+          if (!kind) return;
+          const size = Number(h['content-length'] || -1);
+          // 仅 MIME 识别出的音视频：过小响应通常是分片，跳过（扩展名明确的容器由 onBeforeRequest 记录）
+          if ((kind === 'video' || kind === 'audio') && size > 0 && size < 1024 * 1024) return;
+          if (sniffSeenRecently(details.url + '|mime')) return;
+          const cd = MFL.parseContentDisposition(h['content-disposition'] || '');
+          addSniffCandidate({
+            url: details.url, tabId: details.tabId, kind: kind, mime: mime,
+            size: size > 0 ? size : -1, fileName: cd, from: 'net',
+          }).catch(() => {});
+        });
       }, { urls: ['https://*/*'], types: SNIFF_NET_TYPES });
     }
     if (sendOk) takeoverWatchersOn = true;
   }
-  // Firefox 阻塞式 onHeadersReceived 单独注册（需要 webRequestBlocking 权限）
-  if (IS_GECKO && !firefoxBlockingTried && WR.onHeadersReceived) {
-    firefoxBlockingTried = true;
+  // Firefox 阻塞式 onHeadersReceived：先移除旧监听再按当前权限重挂，避免权限变化导致重复注册
+  if (IS_GECKO && WR.onHeadersReceived) {
+    if (firefoxBlockingHandler) {
+      try { WR.onHeadersReceived.removeListener(firefoxBlockingHandler); } catch { /* ignore */ }
+      firefoxBlockingHandler = null;
+    }
     try {
       WR.onHeadersReceived.addListener(firefoxOnHeaders, { urls: ['https://*/*'], types: ['main_frame'] }, ['blocking', 'responseHeaders']);
+      firefoxBlockingHandler = firefoxOnHeaders;
       dbg('takeover', '已注册 Firefox 阻塞式下载接管');
     } catch (e) {
       dbg('takeover', 'Firefox 阻塞式接管不可用，将退回 downloads 接管', String(e && e.message ? e.message : e));
@@ -2397,23 +2444,59 @@ ensureTakeoverWatchers();
 
 /* -------------------------------- 右键菜单 -------------------------------- */
 
-function setupContextMenu(settings) {
-  if (!ext.contextMenus) return;
-  const want = !!(settings.contextMenu && settings.contextMenu.enabled);
-  if (contextMenuWanted === want) return;
-  contextMenuWanted = want;
-  try { ext.contextMenus.removeAll(() => { void (ext.runtime.lastError); }); } catch { /* ignore */ }
-  if (!want) return;
-  let title = '用 Mirror Fastlane 下载（Gopeed）';
-  try {
-    const m = ext.i18n && ext.i18n.getMessage && ext.i18n.getMessage('ctxDownload');
-    if (m) title = m;
-  } catch { /* ignore */ }
-  try {
-    ext.contextMenus.create({ id: 'mfl-download', title: title, contexts: ['link', 'video', 'audio', 'image'] }, () => { void (ext.runtime.lastError); });
-  } catch { /* ignore */ }
+function removeAllContextMenus() {
+  return new Promise(resolve => {
+    let done = false;
+    const fin = () => { if (!done) { done = true; resolve(); } };
+    try {
+      // Firefox 的 browser.* 只接受无回调/Promise 形式；Chrome 用回调避免未检查 lastError
+      const r = IS_GECKO ? ext.contextMenus.removeAll() : ext.contextMenus.removeAll(fin);
+      if (r && typeof r.then === 'function') r.then(fin, fin);
+      setTimeout(fin, 500);
+    } catch { fin(); }
+  });
 }
 
+async function setupContextMenu(settings) {
+  if (!ext.contextMenus) return;
+  const want = !!(settings.contextMenu && settings.contextMenu.enabled);
+  const wantState = want ? 'on' : 'off';
+  let prev = null;
+  try {
+    const area = sniffSessionArea();
+    if (area) {
+      const o = await area.get(CTX_MENU_SESSION_KEY);
+      prev = o && o[CTX_MENU_SESSION_KEY];
+    }
+  } catch { /* ignore */ }
+  if (prev === wantState) { contextMenuWanted = want; return; }
+  if (contextMenuWanted === want) {
+    // 同一 SW 实例内正在/已经应用：只补写会话标记，避免重复 removeAll/create
+    try { const area = sniffSessionArea(); if (area) await area.set({ [CTX_MENU_SESSION_KEY]: wantState }); } catch { /* ignore */ }
+    return;
+  }
+  contextMenuWanted = want;
+  await removeAllContextMenus();
+  if (want) {
+    let title = '用 Mirror Fastlane 下载（Gopeed）';
+    try {
+      const m = ext.i18n && ext.i18n.getMessage && ext.i18n.getMessage('ctxDownload');
+      if (m) title = m;
+    } catch { /* ignore */ }
+    try {
+      if (IS_GECKO) {
+        const p = ext.contextMenus.create({ id: 'mfl-download', title: title, contexts: ['link', 'video', 'audio', 'image'] });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } else {
+        ext.contextMenus.create({ id: 'mfl-download', title: title, contexts: ['link', 'video', 'audio', 'image'] }, () => { void (ext.runtime.lastError); });
+      }
+    } catch { /* ignore */ }
+  }
+  try {
+    const area = sniffSessionArea();
+    if (area) await area.set({ [CTX_MENU_SESSION_KEY]: wantState });
+  } catch { /* ignore */ }
+}
 async function handleContextDownload(info) {
   const raw = String((info && (info.linkUrl || info.srcUrl)) || '');
   if (!/^https:\/\//i.test(raw)) {
@@ -2508,43 +2591,70 @@ async function addSniffCandidate(c) {
   return null;
 }
 
+async function sniffRegisteredIds(scripting) {
+  if (!scripting || !scripting.getRegisteredContentScripts) return null;
+  let list;
+  try { list = await scripting.getRegisteredContentScripts({ ids: [SNIFF_BRIDGE_ID] }); }
+  catch {
+    try { list = await scripting.getRegisteredContentScripts(); } catch { return null; }
+  }
+  if (!Array.isArray(list)) return null;
+  return new Set(list.map(x => x && x.id).filter(Boolean));
+}
+
 async function syncSniffScripts(settings) {
   const want = !!(settings.sniff && settings.sniff.enabled);
   const scripting = ext.scripting;
-  let can = want;
-  if (want) {
-    try {
-      const has = await ext.permissions.contains({ permissions: ['scripting', 'webRequest'], origins: ['https://*/*'] });
-      can = !!has;
-    } catch { can = false; }
-    if (!scripting || !scripting.registerContentScripts) can = false;
-  }
-  if (!can) {
-    if (sniffScriptsState === 'on' && scripting && scripting.unregisterContentScripts) {
-      try { await scripting.unregisterContentScripts({ ids: ['mfl-sniff-bridge', 'mfl-sniff-main'] }); } catch { /* ignore */ }
-      dbg('sniff', '已注销嗅探内容脚本');
-    }
-    sniffScriptsState = want ? 'no-permission' : 'off';
+  if (!scripting || !scripting.registerContentScripts) {
+    sniffScriptsState = 'unavailable';
     return false;
   }
-  if (sniffScriptsState === 'on') return true;
+  if (!want) {
+    const reg = await sniffRegisteredIds(scripting);
+    if (reg === null || reg.has(SNIFF_BRIDGE_ID)) {
+      if (scripting.unregisterContentScripts) {
+        try { await scripting.unregisterContentScripts({ ids: [SNIFF_BRIDGE_ID] }); } catch { /* ignore */ }
+      }
+    }
+    if (sniffScriptsState === 'on') dbg('sniff', '已注销嗅探内容脚本');
+    sniffScriptsState = 'off';
+    return false;
+  }
+  let hasPerm = false;
   try {
-    try { await scripting.unregisterContentScripts({ ids: ['mfl-sniff-bridge', 'mfl-sniff-main'] }); } catch { /* ignore */ }
-    let mainRegistered = false;
+    hasPerm = !!await ext.permissions.contains({ permissions: ['scripting', 'webRequest'], origins: ['https://*/*'] });
+  } catch { hasPerm = false; }
+  if (!hasPerm) {
+    // 权限被撤销时注销历史注册，避免重新授权后残留脚本继续运行
+    try { if (scripting.unregisterContentScripts) await scripting.unregisterContentScripts({ ids: [SNIFF_BRIDGE_ID] }); } catch { /* ignore */ }
+    sniffScriptsState = 'no-permission';
+    return false;
+  }
+  const reg = await sniffRegisteredIds(scripting);
+  if (reg && reg.has(SNIFF_BRIDGE_ID)) {
+    sniffScriptsState = 'on';
+    return true;
+  }
+  try {
+    try { await scripting.unregisterContentScripts({ ids: [SNIFF_BRIDGE_ID] }); } catch { /* ignore */ }
+    const def = {
+      id: SNIFF_BRIDGE_ID,
+      matches: ['https://*/*'],
+      js: ['content/sniff-bridge.js'],
+      runAt: 'document_idle',
+      allFrames: false,
+      persistAcrossSessions: false,
+    };
     try {
-      await scripting.registerContentScripts([
-        { id: 'mfl-sniff-bridge', matches: ['https://*/*'], js: ['content/sniff-bridge.js'], runAt: 'document_idle', allFrames: false },
-        { id: 'mfl-sniff-main', matches: ['https://*/*'], js: ['inject/sniff-main.js'], runAt: 'document_start', world: 'MAIN', allFrames: false },
-      ]);
-      mainRegistered = true;
+      await scripting.registerContentScripts([def]);
     } catch (e) {
-      // 部分 Firefox 版本不支持脚本注册的 world:'MAIN'：退化只注册 DOM/性能桥接
-      await scripting.registerContentScripts([
-        { id: 'mfl-sniff-bridge', matches: ['https://*/*'], js: ['content/sniff-bridge.js'], runAt: 'document_idle', allFrames: false },
-      ]).catch(() => {});
+      // 个别浏览器版本不认 persistAcrossSessions：退化不带该字段重试一次
+      const def2 = Object.assign({}, def);
+      delete def2.persistAcrossSessions;
+      await scripting.registerContentScripts([def2]);
     }
     sniffScriptsState = 'on';
-    dbg('sniff', '嗅探内容脚本已注册', { mainRegistered: mainRegistered });
+    dbg('sniff', '嗅探内容脚本已注册');
     return true;
   } catch (e) {
     sniffScriptsState = 'error';
@@ -2555,8 +2665,8 @@ async function syncSniffScripts(settings) {
 
 async function syncTakeover(settings) {
   const s = settings || await getSettings();
-  cachedSettings = s;
-  setupContextMenu(s);
+  setCachedSettings(s);
+  await setupContextMenu(s).catch(() => {});
   await hydrateSniff().catch(() => {});
   await syncSniffScripts(s).catch(() => {});
   ensureTakeoverWatchers();
@@ -2569,7 +2679,6 @@ if (ext.tabs && ext.tabs.onRemoved) {
 }
 if (ext.permissions && ext.permissions.onAdded) {
   ext.permissions.onAdded.addListener(() => {
-    firefoxBlockingTried = false;
     ensureTakeoverWatchers();
     syncTakeover().catch(() => {});
   });
@@ -2580,7 +2689,6 @@ if (ext.permissions && ext.permissions.onRemoved) {
     syncTakeover().catch(() => {});
   });
 }
-
 /* --------------------------------- 生命周期 ------------------------------- */
 
 /**
@@ -2641,6 +2749,10 @@ function scheduleBootstrap(full) {
   // 推迟一个宏任务，让同轮的 onInstalled / onStartup 事件先合并进来
   bootTimer = setTimeout(runScheduledBootstrap, 0);
 }
-ext.runtime.onInstalled.addListener(() => { scheduleBootstrap(true); });
+ext.runtime.onInstalled.addListener(() => {
+  try { const area = sniffSessionArea(); if (area) area.remove(CTX_MENU_SESSION_KEY).catch(() => {}); } catch { /* ignore */ }
+  try { contextMenuWanted = null; } catch { /* ignore */ }
+  scheduleBootstrap(true);
+});
 ext.runtime.onStartup.addListener(() => { scheduleBootstrap(true); });
 scheduleBootstrap(false);

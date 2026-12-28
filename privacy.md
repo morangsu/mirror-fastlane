@@ -19,7 +19,7 @@
 | 你开启 raw 后的失败率统计 | 只存本机（不上传） | 最近 30 分钟 raw 请求的成功 / 失败计数与「无法观测」次数；达到阈值只触发一次本地重测 |
 | 你开启「哈希校验」并点击取哈希 | `api.github.com` | 仓库名与你填写的 Token（若填了） |
 | 你开启「下载时写校验任务」并点击下载 | `api.github.com` | 同上。每个文件最多一次，用于取期望哈希 |
-| 你开启「通用下载接管」后触发浏览器下载（非 GitHub 域名） | 本机服务 `http://127.0.0.1:19317/dispatch`（`kind:"generic"`） | 下载 URL、文件名、大小、来源，以及该请求的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language / Origin（仅内存保存 60 秒、单次使用，只发本机服务，由本机服务转交本机 Gopeed） |
+| 你开启「通用下载接管」后触发浏览器下载（非 GitHub 域名） | 本机服务 `http://127.0.0.1:19317/dispatch`（`kind:"generic"`） | 下载 URL、文件名、大小、来源，以及该请求的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language（仅内存保存 60 秒、单次使用，只发本机服务，由本机服务转交本机 Gopeed） |
 | 你使用右键菜单 / 弹窗「本页资源」点选下载 | 本机服务 `http://127.0.0.1:19317/dispatch` | 你点选资源的 URL 与同一请求的上述请求头 |
 | 你开启「资源嗅探」后浏览 https 页面 | 仅本机浏览器（不上传） | 页面内媒体/压缩包 URL、页面标题与 URL；候选只存在本机 `storage.session`，30 分钟过期、单页最多 50 条 |
 
@@ -64,9 +64,9 @@ Token 只发往 `api.github.com`，不会附加到任何镜像请求上。
 
 ## 扩展不会做什么
 
-- 不读取你的浏览历史、书签、Cookie、表单内容
-- 不修改页面内容（除了在你明确开启「页面标记」时，给下载链接旁加一个角标）
-- 默认只在 `github.com` 运行内容脚本；仅当你开启「资源嗅探」并授权后，才在 https 页面动态注入只读嗅探桥接与页面钩子（记录媒体/压缩包请求 URL，不读取或修改响应内容），关闭嗅探即注销
+- 不读取你的浏览历史、书签、表单内容；Cookie 仅在开启「通用下载接管」或「资源嗅探」时作为即将下载/媒体请求的请求头读取（仅内存 60 秒、只发本机服务，见上）
+- 不修改页面内容（除了在你明确开启「页面标记」时，给下载链接旁加一个角标）；资源嗅探只在隔离世界运行一个只读桥接脚本扫描 DOM/performance，不向页面 MAIN world 注入或改写页面 JS
+- 默认只在 `github.com` 运行内容脚本；仅当你开启「资源嗅探」并授权后，才在 https 页面动态注册只读嗅探桥接（隔离世界，仅扫描 DOM 与 performance 条目，不改写页面 JS、不注入 MAIN world，不读取或修改响应内容），关闭嗅探或权限被撤销即注销
 - 不把 Cookie 上传到任何远程服务器；仅在你开启下载接管/嗅探时读取即将下载或媒体请求的 Cookie / Referer / Authorization 等请求头，只保存在内存 60 秒并只发往本机服务
 - 不执行任何远程下发代码（远程清单只作为 JSON 数据解析，字段按 https 白名单校验，且必须通过内置公钥的 ECDSA P-256 签名校验；未签名 / 验签失败 / 空清单一律拒绝）
 - 不使用 `eval`、`new Function`、动态 `<script>`
@@ -77,7 +77,7 @@ Token 只发往 `api.github.com`，不会附加到任何镜像请求上。
 
 回源凭据由用户选择：与脚本同目录的 `auth.txt`（可 DPAPI 加密，由 `set-hook-token.ps1` 生成）、`GITHUB_TOKEN` 环境变量，或匿名访问。凭据只出现在 `Authorization` 请求头里，不写日志、`outbox.txt` 或通知。匿名访问按出口 IP 限 60 次/小时，可能降级为 `pass-unverified`。
 
-`tools/mirror-fastlane/` 编译出的 `mirror-fastlane.exe` 同样不属于扩展本体，是可选的本地常驻监听：只绑定 `127.0.0.1:19317` 接收 Gopeed 的 Webhook POST，只处理 GitHub 来源的下载；成功时计算 SHA-256 并向 `api.github.com` 发一次只读 GET 复核官方 digest，失败时向本机 `outbox.txt` 写一行失败记录，镜像失败次数记在 `webhook-state.json`。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件，也不带任何遥测。
+`tools/mirror-fastlane/` 编译出的 `mirror-fastlane.exe` 同样不属于扩展本体，是可选的本地常驻监听：只绑定 `127.0.0.1:19317` 接收 Gopeed 的 Webhook POST 与扩展的 `/dispatch` 请求；GitHub 下载走镜像 + 哈希校验，开启通用下载接管/嗅探后另接受仅限 https 公网地址的通用下载（拒绝 URL 凭据、私网/回环主机与非白名单请求头，请求体 ≤64KB）；成功时计算 SHA-256 并向 `api.github.com` 发一次只读 GET 复核官方 digest，失败时向本机 `outbox.txt` 写一行失败记录，镜像失败次数记在 `webhook-state.json`。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件，也不带任何遥测。
 
 使用者应自行审查这些程序与脚本；作者仅保证其在开发者本人设备上可用。
 

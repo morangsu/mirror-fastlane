@@ -796,12 +796,28 @@ eq('接管：排除扩展名', MFL.shouldTakeoverDownload({ url: 'https://x.com/
 eq('接管：小于阈值放行给浏览器', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.zip', size: 100 }, TK()).reason, 'too-small');
 eq('接管：未知大小仍接管', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.zip', size: -1 }, TK()).take, true);
 ok('私网判断：IPv6/回环/单标签', MFL.isPrivateHostLiteral('::1') && MFL.isPrivateHostLiteral('[fe80::1]') && MFL.isPrivateHostLiteral('intranet') && !MFL.isPrivateHostLiteral('8.8.8.8'));
+ok('私网判断：尾部点与数字简写一律拦下',
+  ['localhost.', 'printer.local.', '127.1', '0177.0.0.1', '0x7f.0.0.1', '127.0.0.1.', '127..0.1', '0']
+    .every(h => MFL.isPrivateHostLiteral(h)) &&
+  !MFL.isPrivateHostLiteral('example.com') && !MFL.isPrivateHostLiteral('8.8.8.8'));
+ok('私网判断：严格四段公网 IPv4 放行、非法段拒绝',
+  !MFL.isPrivateHostLiteral('1.1.1.1') && MFL.isPrivateHostLiteral('256.1.1.1'));
+const takeoverOn = over => Object.assign({ enabled: true, takeover: { mode: 'all-https', minBytes: 0, excludeHosts: [], excludeExts: [] } }, over || {});
+eq('接管：总开关关闭时不接管', MFL.shouldTakeoverDownload({ url: 'https://example.com/a.zip', size: 5000 }, takeoverOn({ enabled: false })).reason, 'inactive');
+ok('生效时段判定（注入分钟数，不依赖运行时钟）',
+  MFL.isTakeoverAllowedNow(takeoverOn({ activeWindow: { enabled: true, start: '20:00', end: '02:00' } }), 23 * 60) === true &&
+  MFL.isTakeoverAllowedNow(takeoverOn({ activeWindow: { enabled: true, start: '20:00', end: '02:00' } }), 12 * 60) === false &&
+  MFL.isTakeoverAllowedNow(takeoverOn({ activeWindow: { enabled: false } }), 12 * 60) === true);
 const respHdrs = [{ name: 'Content-Disposition', value: 'attachment; filename="report.bin"' }, { name: 'Content-Length', value: '2048' }];
 const rv = MFL.shouldTakeoverResponse({ url: 'https://dl.example.com/get', statusCode: 200, responseHeaders: respHdrs }, TK());
 ok('Firefox 附件响应识别', rv.take && rv.fileName === 'report.bin' && rv.size === 2048);
 ok('Firefox 普通 HTML 不接管', !MFL.shouldTakeoverResponse({ url: 'https://x.com/', statusCode: 200, responseHeaders: [{ name: 'content-type', value: 'text/html' }] }, TK()).take);
-const hdr = MFL.sanitizeDispatchHeaders({ cookie: 'a=b', Referer: 'https://r/', 'X-Evil': '1', Authorization: 'Bearer\r\nX' });
+const respOff = MFL.shouldTakeoverResponse({ url: 'https://dl.example.com/get', statusCode: 200, responseHeaders: respHdrs }, takeoverOn({ enabled: false }));
+ok('Firefox 附件：总开关关闭时不接管', !respOff.take && respOff.reason === 'inactive', JSON.stringify(respOff));
+ok('响应头归一化导出可复用', MFL.headersToLowerMap([{ name: 'Content-Type', value: 'video/mp4' }])['content-type'] === 'video/mp4');
+const hdr = MFL.sanitizeDispatchHeaders({ cookie: 'a=b', Referer: 'https://r/', 'X-Evil': '1', Authorization: 'Bearer\r\nX', Origin: 'https://p.test/' });
 ok('请求头白名单与换行清洗', hdr.Cookie === 'a=b' && hdr.Referer === 'https://r/' && !('X-Evil' in hdr) && hdr.Authorization === 'Bearer X');
+ok('请求头白名单不再透传 Origin', !('Origin' in hdr));
 ok('嗅探分类：URL/MIME', MFL.classifySniffCandidate({ url: 'https://x.com/a/index.m3u8' }).type === 'hls' &&
   MFL.sniffTypeFromMime('video/mp4') === 'video' && MFL.sniffTypeFromMime('application/vnd.apple.mpegurl') === 'hls' &&
   !MFL.classifySniffCandidate({ url: 'http://x.com/a.mp4' }).ok && !MFL.classifySniffCandidate({ url: 'https://127.0.0.1/a.mp4' }).ok);
@@ -841,14 +857,28 @@ ok('后台：generic dispatch 与能力检测', bgSrc.includes("kind: 'generic'"
   bgSrc.includes('WR.onBeforeSendHeaders.addListener'));
 ok('后台：Chrome downloads 接管、右键菜单与嗅探', bgSrc.includes('function takeoverDownloadById') &&
   bgSrc.includes("'mfl-download'") && bgSrc.includes('function syncSniffScripts') && bgSrc.includes("'sniff-candidate'"));
+ok('后台：冷启动事件 await 设置而非依赖 null 快照',
+  bgSrc.includes('function loadSettingsCached()') && bgSrc.includes('await loadSettingsCached()') &&
+  !bgSrc.includes('if (!s || !(s.takeover && s.takeover.mode === \'all-https\')) return;\n    takeoverDownloadById'));
+ok('后台：嗅探脚本用 getRegisteredContentScripts 避免重复注册并显式注销',
+  bgSrc.includes('getRegisteredContentScripts') && bgSrc.includes('persistAcrossSessions: false') &&
+  !bgSrc.includes("world: 'MAIN'") && bgSrc.includes("reason: 'sniff-disabled'"));
+ok('后台：Firefox 阻塞监听先 removeListener 再重挂',
+  bgSrc.includes('firefoxBlockingHandler') && bgSrc.includes('removeListener(firefoxBlockingHandler)'));
+ok('后台：嗅探过滤 Content-Range/分片且右键菜单用会话状态防重建',
+  bgSrc.includes("if (h['content-range']) return;") && bgSrc.includes('CTX_MENU_SESSION_KEY') &&
+  bgSrc.includes('removeAllContextMenus'));
 const mfNow = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
-ok('manifest：contextMenus/scripting/web_accessible/新模块', mfNow.permissions.includes('contextMenus') &&
-  mfNow.optional_permissions.includes('scripting') && Array.isArray(mfNow.web_accessible_resources) &&
+ok('manifest：contextMenus/scripting/新模块，且不再暴露 MAIN world 资源', mfNow.permissions.includes('contextMenus') &&
+  mfNow.optional_permissions.includes('scripting') && !('web_accessible_resources' in mfNow) &&
   mfNow.background.scripts.includes('lib/header-cache.js') && mfNow.background.scripts.includes('lib/sniff-store.js'));
-ok('构建脚本：复制 inject 目录并为 Firefox 添加 webRequestBlocking', readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes("'inject'") &&
+ok('构建脚本：不再复制 inject 目录，Firefox 仍加 webRequestBlocking',
+  !readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes("'inject'") &&
   readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes('webRequestBlocking'));
-ok('嗅探脚本存在且白名单放行 sniff-candidate', existsSync(join(ROOT, 'inject', 'sniff-main.js')) &&
-  existsSync(join(ROOT, 'content', 'sniff-bridge.js')) && bgSrc.includes("'sniff-candidate'"));
+const bridgeSrcNew = readFileSync(join(ROOT, 'content', 'sniff-bridge.js'), 'utf8');
+ok('嗅探只保留隔离世界桥接，不再注入页面脚本或 postMessage 转发',
+  existsSync(join(ROOT, 'content', 'sniff-bridge.js')) && !existsSync(join(ROOT, 'inject')) &&
+  !bridgeSrcNew.includes("addEventListener('message'") && !bridgeSrcNew.includes('postMessage'));
 
 /* -------------------------------- 汇总 -------------------------------- */
 

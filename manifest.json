@@ -79,15 +79,5 @@
     "webRequest",
     "notifications",
     "scripting"
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "inject/sniff-main.js"
-      ],
-      "matches": [
-        "https://*/*"
-      ]
-    }
   ]
 }

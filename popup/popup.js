@@ -103,7 +103,8 @@ function renderSniff(candidates, enabled) {
   if (!Array.isArray(candidates) || !candidates.length) { card.style.display = 'none'; return; }
   card.style.display = '';
   $('sniffCount').textContent = '（' + candidates.length + '）';
-  for (const c of candidates.slice(0, 20)) {
+  const shown = candidates.slice(0, 50);
+  for (const c of shown) {
     const row = document.createElement('div');
     row.className = 'sniff-item';
     const info = document.createElement('div');
@@ -114,7 +115,7 @@ function renderSniff(candidates, enabled) {
     name.title = c.url;
     const meta = document.createElement('div');
     meta.className = 'sniff-meta';
-    meta.textContent = [SNIFF_KIND[c.kind] || c.kind || '资源', fmtSize(c.size), c.from === 'hook' ? '播放器' : c.from === 'perf' ? '页面性能' : c.from === 'dom' ? '页面' : '网络'].filter(Boolean).join(' · ');
+    meta.textContent = [SNIFF_KIND[c.kind] || c.kind || '资源', fmtSize(c.size), c.from === 'perf' ? '页面性能' : c.from === 'dom' ? '页面' : '网络'].filter(Boolean).join(' · ');
     info.appendChild(name);
     info.appendChild(meta);
     const btn = document.createElement('button');
@@ -137,6 +138,7 @@ function renderSniff(candidates, enabled) {
     row.appendChild(btn);
     list.appendChild(row);
   }
+  if (candidates.length > shown.length) $('sniffCount').textContent += ' · 仅显示前 ' + shown.length + ' 条';
   if (!enabled) $('sniffCount').textContent += ' · 嗅探未开启';
 }
 

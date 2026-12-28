@@ -1,5 +1,6 @@
 /* 镜像快车道 - 资源嗅探页面桥接（隔离 world，仅嗅探开启时动态注册）
- * 收集 DOM 中的媒体/压缩包链接与 MAIN world hook 的 postMessage 上报，去重后发给后台。
+ * 只扫描 DOM（video/audio/source/a）与 performance 资源条目，去重后发给后台；
+ * 不注入页面 MAIN world、不改写页面 JS，避免触发站点兼容/反爬问题。
  */
 (function () {
   'use strict';
@@ -28,15 +29,6 @@
       ext.runtime.sendMessage(msg).catch(() => {});
     } catch (e) { /* ignore */ }
   }
-
-  // MAIN world hook → window.postMessage → 这里校验来源后转发
-  window.addEventListener('message', ev => {
-    if (ev.source !== window) return;
-    const d = ev.data;
-    if (!d || d.__mflSniff !== 1 || typeof d.url !== 'string') return;
-    if (!/^https:\/\//i.test(d.url)) return;
-    report(d.url, { from: 'hook' });
-  });
 
   function scanDom() {
     try {

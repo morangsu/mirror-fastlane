@@ -463,26 +463,6 @@ const DISPATCH_BODY_MAX: usize = 64 * 1024;
 const GENERIC_HEADER_MAX: usize = 16;
 const GENERIC_HEADER_BYTES_MAX: usize = 8192;
 
-fn is_private_ipv4(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 || !parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())) {
-        return false;
-    }
-    let mut oct = [0u16; 4];
-    for (i, p) in parts.iter().enumerate() {
-        let Ok(n) = p.parse::<u16>() else { return false };
-        if n > 255 { return true; }
-        oct[i] = n;
-    }
-    oct[0] == 0
-        || oct[0] == 10
-        || oct[0] == 127
-        || (oct[0] == 169 && oct[1] == 254)
-        || (oct[0] == 172 && (16..=31).contains(&oct[1]))
-        || (oct[0] == 192 && oct[1] == 168)
-        || (oct[0] == 100 && (64..=127).contains(&oct[1]))
-}
-
 /// 通用下载 URL 校验：仅 https、无凭据、公网主机（与扩展侧 core.js 语义一致）
 fn validate_generic_url(url: &str) -> Result<(), &'static str> {
     if url.is_empty() || url.len() > 4096 { return Err("invalid url length"); }
@@ -498,16 +478,46 @@ fn validate_generic_url(url: &str) -> Result<(), &'static str> {
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    let h = host.to_ascii_lowercase();
+    let h_raw = host.to_ascii_lowercase();
+    // 去掉尾部的点，防止 localhost. / *.local. / 127.0.0.1. 绕过
+    let h = h_raw.trim_end_matches('.').to_string();
     if h.is_empty() { return Err("missing host"); }
+    if h.split('.').any(|l| l.is_empty()) { return Err("invalid host"); }
     if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || h == "0.0.0.0" {
         return Err("private host not allowed");
     }
-    if is_private_ipv4(&h) { return Err("private host not allowed"); }
     if h.contains(':') {
         if h == "::" || h == "::1" || h.starts_with("fc") || h.starts_with("fd")
             || h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb")
             || h.starts_with("::ffff:")
+        {
+            return Err("private host not allowed");
+        }
+        return Ok(());
+    }
+    // 数字/十六进制简写（127.1、0x7f.0.0.1、0177.0.0.1、2130706433 等）：只接受严格四段十进制 IPv4
+    let labels: Vec<&str> = h.split('.').collect();
+    let numericish = labels.iter().all(|l| {
+        !l.is_empty()
+            && (l.chars().all(|c| c.is_ascii_digit())
+                || (l.starts_with("0x") && l.len() > 2 && l[2..].chars().all(|c| c.is_ascii_hexdigit())))
+    });
+    if numericish {
+        if labels.len() != 4 { return Err("invalid ipv4 host"); }
+        let mut oct = [0u16; 4];
+        for (i, l) in labels.iter().enumerate() {
+            if !l.chars().all(|c| c.is_ascii_digit()) { return Err("invalid ipv4 host"); }
+            if l.len() > 1 && l.starts_with('0') { return Err("invalid ipv4 host"); }
+            let Ok(n) = l.parse::<u16>() else { return Err("invalid ipv4 host") };
+            if n > 255 { return Err("invalid ipv4 host"); }
+            oct[i] = n;
+        }
+        let (a, b) = (oct[0], oct[1]);
+        if a == 0 || a == 10 || a == 127
+            || (a == 169 && b == 254)
+            || (a == 172 && (16..=31).contains(&b))
+            || (a == 192 && b == 168)
+            || (a == 100 && (64..=127).contains(&b))
         {
             return Err("private host not allowed");
         }
@@ -525,7 +535,6 @@ fn canonical_header_name(name: &str) -> Option<&'static str> {
         "user-agent" => Some("User-Agent"),
         "accept" => Some("Accept"),
         "accept-language" => Some("Accept-Language"),
-        "origin" => Some("Origin"),
         _ => None,
     }
 }
@@ -564,6 +573,12 @@ fn handle_dispatch_generic(ctx: &Context, req: &DispatchRequest, cors: &str) -> 
             return json_err("400 Bad Request", why, cors);
         }
     };
+    if !req.expected.trim().is_empty() {
+        return json_err("400 Bad Request", "expected hash not allowed for generic", cors);
+    }
+    let source: String = req.source.chars().filter(|c| !c.is_control()).take(32).collect();
+    let req_name_raw: String = req.name.chars().filter(|c| !c.is_control()).collect();
+    let req_name: String = req_name_raw.trim().chars().take(240).collect();
     let dl_dir = if cfg.download_dir.trim().is_empty() {
         ctx.download_dir.to_string_lossy().to_string()
     } else { cfg.download_dir.clone() };
@@ -598,8 +613,8 @@ fn handle_dispatch_generic(ctx: &Context, req: &DispatchRequest, cors: &str) -> 
     let resolved_name = rv.get("data").and_then(|d| d.get("res")).and_then(|r| r.get("files"))
         .and_then(|f| f.as_array()).and_then(|a| a.first())
         .and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_string();
-    let name = if !req.name.trim().is_empty() {
-        crate::clean_outbox_field(req.name.trim())
+    let name = if !req_name.is_empty() {
+        crate::clean_outbox_field(&req_name)
     } else if !resolved_name.is_empty() {
         crate::clean_outbox_field(&resolved_name)
     } else {
@@ -625,7 +640,7 @@ fn handle_dispatch_generic(ctx: &Context, req: &DispatchRequest, cors: &str) -> 
         let mut store = ctx.lock_intents();
         store.put(Intent {
             task_id: task_id.clone(), name: name.clone(), url: url.clone(),
-            expected: String::new(), source: req.source.clone(),
+            expected: String::new(), source: source.clone(),
             repo: String::new(), tag: String::new(), asset_id: 0, size: req.size,
             ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
             kind: "generic".into(),
@@ -634,7 +649,7 @@ fn handle_dispatch_generic(ctx: &Context, req: &DispatchRequest, cors: &str) -> 
     }
     log(&ctx.log_file, &format!(
         "DISPATCH generic ok task_id={} source={} headers={}",
-        task_id, req.source, headers.len()
+        task_id, source, headers.len()
     ));
     json_ok(&serde_json::json!({"taskId": task_id, "name": name}), cors)
 }
@@ -1125,6 +1140,20 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
         log(&ctx.log_file, &format!("DOWNLOAD_DONE retry verify task={}", task_id));
     }
 
+    // 通用下载（非 GitHub）：不等文件落盘、不定位文件、不做 SHA-256，直接回流完成结果。
+    // 落盘文件名/目录可能与配置不同，若走文件查找失败会被误报成“未能完成校验”。
+    if intent.kind == "generic" {
+        let mut store = ctx.lock_intents();
+        store.take(&task_id);
+        store.push_result(ResultEntry {
+            task_id: task_id.clone(), name: name.clone(), actual: String::new(),
+            state: "ok".into(), trust: "skipped".into(), ts: crate::now_ms(),
+        });
+        store.save(&ctx.intent_file);
+        log(&ctx.log_file, &format!("DONE generic (skip file lookup/hash) task={} name={}", task_id, name));
+        return "done-generic".into();
+    }
+
     let Some(file_path) = resolve_download_file(&task, &intent, wait_tries) else {
         push_unverified_result(ctx, &task_id, &name);
         ctx.emit("未能完成校验", "下载已完成，但未找到落盘文件；可在 Gopeed 重试或手动比对");
@@ -1134,19 +1163,6 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
     let exact = task_file_path(&task);
     if exact.as_deref() != Some(file_path.as_path()) {
         log(&ctx.log_file, &format!("DONE resolved renamed file {}", file_path.display()));
-    }
-
-    // 通用下载（非 GitHub）不做 SHA-256：大文件全量哈希开销高，也没有官方期望值可比对
-    if intent.kind == "generic" {
-        let mut store = ctx.lock_intents();
-        store.take(&task_id);
-        store.push_result(ResultEntry {
-            task_id: task_id.clone(), name: name.clone(), actual: String::new(),
-            state: "ok".into(), trust: "skipped".into(), ts: crate::now_ms(),
-        });
-        store.save(&ctx.intent_file);
-        log(&ctx.log_file, &format!("DONE generic (skip hash) {}", file_path.display()));
-        return "done-generic".into();
     }
 
     // SHA-256、回源 GitHub API 与通知都在锁外执行，多个下载同时完成互不阻塞
@@ -1604,6 +1620,13 @@ mod tests {
             "https://[fc00::1]/a.zip",
             "https://intranet/a.zip",
             "https://example.com/a b.zip",
+            "https://localhost./a.zip",
+            "https://printer.local./a.zip",
+            "https://127.0.0.1./a.zip",
+            "https://127.1/a.zip",
+            "https://0177.0.0.1/a.zip",
+            "https://0x7f.0.0.1/a.zip",
+            "https://127..0.1/a.zip",
             "",
         ] {
             assert!(validate_generic_url(bad).is_err(), "should reject {}", bad);
@@ -1636,6 +1659,41 @@ mod tests {
         let mut huge = BTreeMap::new();
         huge.insert("Cookie".to_string(), "a".repeat(5000));
         assert_eq!(sanitize_generic_headers(&huge).unwrap_err(), "invalid header value");
+
+        let mut origin = BTreeMap::new();
+        origin.insert("Origin".to_string(), "https://example.com".to_string());
+        assert_eq!(sanitize_generic_headers(&origin).unwrap_err(), "header not allowed");
+    }
+
+    #[test]
+    fn generic_done_skips_file_lookup_even_when_file_missing() {
+        let s = "s".repeat(32);
+        let ctx = test_ctx(&s);
+        ctx.lock_intents().put(Intent {
+            task_id: "generic-1".into(),
+            name: "remote.zip".into(),
+            url: "https://example.com/remote.zip".into(),
+            expected: String::new(),
+            source: "downloads-api".into(),
+            repo: String::new(),
+            tag: String::new(),
+            asset_id: 0,
+            size: 0,
+            ts: crate::now_ms(),
+            kind: "generic".into(),
+        });
+        let missing_dir = std::env::temp_dir().join("mfl_generic_missing_dir_test");
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        let ev = event_json("DOWNLOAD_DONE", "generic-1", "remote.zip", &missing_dir);
+        assert_eq!(handle_event_inner(&ctx, &ev, 1), "done-generic");
+        {
+            let store = ctx.lock_intents();
+            assert!(store.intents.is_empty(), "generic intent should be consumed");
+            assert_eq!(store.results.len(), 1);
+            assert_eq!(store.results[0].trust, "skipped");
+            assert_eq!(store.results[0].state, "ok");
+            assert_eq!(store.results[0].name, "remote.zip");
+        }
     }
 
     #[test]

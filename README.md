@@ -64,11 +64,11 @@ node build.mjs   # 产出 dist/edge、dist/firefox
 默认只接管 GitHub 下载链接（镜像 + SHA-256 校验）；可在扩展设置页「下载接管与资源嗅探」按需打开：
 
 - **通用下载接管**：接管模式选「所有 https 网站下载」后，浏览器触发的下载（Chrome/Edge `downloads` 事件、Firefox 阻塞式 `webRequest` 附件识别）会暂停并交给本机服务 → Gopeed；成功后取消浏览器下载项，失败/超时恢复原生下载，不产生双份文件。GitHub 域名始终继续走原有镜像与校验链路。默认排除 html/pdf/json 等直接展示类型，可配置最小大小、排除域名、排除扩展名。
-- **请求头透传**：`webRequest` 捕获的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language / Origin 仅保存在扩展内存（60 秒过期、单次消费、不写日志），只发往本机服务（`127.0.0.1:19317`）；本机服务再次按白名单校验后随 Gopeed `resolve` 的 `req.extra.header` 透传（并强制 `Accept-Encoding: identity`）。
+- **请求头透传**：`webRequest` 捕获的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language 仅保存在扩展内存（60 秒过期、单次消费、不写日志），只发往本机服务（`127.0.0.1:19317`）；本机服务再次按白名单校验后随 Gopeed `resolve` 的 `req.extra.header` 透传（并强制 `Accept-Encoding: identity`）。
 - **右键菜单**：链接 / 视频 / 音频 / 图片 → 「用 Mirror Fastlane 下载（Gopeed）」。
-- **资源嗅探**：开启后动态注册 `content/sniff-bridge.js` 与 `inject/sniff-main.js`（MAIN world hook `fetch`/XHR/媒体 src），并用 `webRequest` 观察媒体/流媒体/压缩包 MIME；候选只存在本机会话存储（单页最多 50 条、30 分钟过期），在弹窗「本页资源」中列表展示，用户点「下载」才提交。直链媒体 / HLS / DASH 交给 Gopeed（若 Gopeed 不支持带请求头解析 m3u8，仅保留识别提示）。
+- **资源嗅探**：开启后动态注册隔离世界的 `content/sniff-bridge.js`（只扫描 DOM 媒体/链接与 performance 资源条目，不向页面 MAIN world 注入脚本、不改写页面 JS），并用 `webRequest` 观察媒体/流媒体/压缩包 MIME；过滤带 `Content-Range` 的响应、`m4s`/`ts` 等分片以及过小的纯 MIME 响应，避免分片挤掉真正的媒体主文件。候选只存在本机会话存储（单页最多 50 条、30 分钟过期），在弹窗「本页资源」中列表展示，用户点「下载」才提交。直链媒体 / HLS / DASH 会提交给 Gopeed；若 Gopeed 不支持某类型（如 DASH）或需要特殊请求头且解析失败，弹窗会显示提交失败原因，不影响已发现列表。
 - **权限按需申请**：开启「所有 https 网站」或「资源嗅探」时，才在点击手势中申请 `https://*/*`、`webRequest`、`scripting`（Firefox 另加 `webRequestBlocking`）；默认安装不增加任何主机权限弹窗。原 GitHub 专属 `api.github.com` 权限逻辑不变。
-- **安全边界**：`/dispatch` 的 `kind:"generic"` 只接受 https 公网地址，拒绝用户名密码、本地主机与私网/回环/链路本地 IP（SSRF 防护），请求头白名单/条数/大小限制；本机服务仍要求 `X-MFL-Client` 与扩展 Origin。通用下载完成后**不做 SHA-256**（无期望值可比对），只推送完成/失败结果。
+- **安全边界**：`/dispatch` 的 `kind:"generic"` 只接受 https 公网地址，拒绝用户名密码、尾部点/数字简写（如 `localhost.`、`127.1`、`0x7f.0.0.1`）与私网/回环/链路本地 IP（SSRF 字面量校验），请求头白名单/条数/大小限制；本机服务仍要求 `X-MFL-Client` 与扩展 Origin。注意：仅按 URL 主机名做字面量校验，不解析 DNS，也不拦截目标站点自身 302 重定向到内网的情况；`Cookie`/`Authorization` 在 Gopeed 跟随跨域重定向时是否外发取决于 Gopeed 的重定向策略。通用下载完成后**不做 SHA-256**（无期望值可比对），只推送完成/失败结果。
 
 ## 检查更新
 
