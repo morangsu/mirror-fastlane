@@ -64,8 +64,8 @@ const TOAST_EN = {
   '无法连接本机服务': 'Cannot reach the local service',
   '已探测到 Gopeed 路径，点「保存本机服务配置」生效': 'Gopeed path detected — click Save to apply',
   '已自动获取本机服务密钥': 'Local service secret fetched automatically',
-  '下载接管设置已保存': 'Download takeover settings saved',
-  '未获得所需权限，下载接管/资源嗅探未开启': 'Permission denied: download takeover / resource sniffing stays off',
+  'GitHub 页面设置已保存': 'GitHub page settings saved',
+  '未获得所需权限，下载接管/资源嗅探未开启': 'Permission denied',
   '已刷新本机服务状态': 'Local service status refreshed',
   '未获取到密钥：请先双击 release exe 完成安装，或检查本机服务': 'Could not fetch secret: run the release exe once or check the local service',
   '未自动发现 gopeed.exe：请手动填写完整路径，或点 exe 配置窗口的「浏览…」': 'gopeed.exe not auto-detected: enter its full path, or use Browse in the exe settings window',
@@ -188,6 +188,25 @@ function renderMirrors() {
     hostDiv.style.fontSize = '11.5px';
     hostDiv.textContent = MFL.hostOf(m.base);
     tdName.appendChild(hostDiv);
+
+    // 能力标签：release / archive / raw / clone / gist
+    const capsDiv = document.createElement('div');
+    capsDiv.style.cssText = 'margin-top:3px;display:flex;gap:4px;flex-wrap:wrap';
+    const caps = MFL.normalizeCapabilities(m.capabilities);
+    for (const c of caps) {
+      const ct = document.createElement('span');
+      ct.className = 'tag';
+      ct.textContent = CAP_LABEL[c] || c;
+      ct.title = '声明支持：' + c;
+      capsDiv.appendChild(ct);
+    }
+    if (!caps.length) {
+      const none = document.createElement('span');
+      none.className = 'tag warn';
+      none.textContent = '无声明能力';
+      capsDiv.appendChild(none);
+    }
+    tdName.appendChild(capsDiv);
 
     // note 与 seedKbps 以前只存在数据里、界面从不显示（比如镜像作者给的限流提示）
     if (m.note) {
@@ -573,89 +592,36 @@ async function loadServiceStatus(showToast) {
 
 $('svcReload').addEventListener('click', () => loadServiceStatus(true));
 
-/* ---------------------- 下载接管与资源嗅探设置 ---------------------- */
+/* ---------------------- GitHub 页面与保护设置 ---------------------- */
+const CAP_LABEL = { release: 'Release', archive: 'Archive', raw: 'Raw', clone: 'Clone', gist: 'Gist' };
+
 function renderTakeoverForm() {
   const s = (state && state.settings) || {};
-  const t = s.takeover || {};
-  $('takeoverMode').value = t.mode || 'github-only';
-  const minB = Number(t.minBytes);
-  $('takeoverMinKb').value = String(Math.max(0, Math.round((Number.isFinite(minB) ? minB : 262144) / 1024)));
-  $('takeoverExcludeHosts').value = Array.isArray(t.excludeHosts) ? t.excludeHosts.join('\n') : '';
-  $('takeoverExcludeExts').value = Array.isArray(t.excludeExts) ? t.excludeExts.join(', ') : '';
+  const priv = s.privateRepoProtection || {};
+  const pl = s.pageLinks || {};
+  $('privateRepoProtection').checked = priv.enabled !== false;
+  $('pageMirrorLink').checked = pl.mirrorLink !== false;
+  $('pageCloneLink').checked = pl.clone !== false;
   $('ctxMenuEnabled').checked = !(s.contextMenu && s.contextMenu.enabled === false);
-  $('sniffEnabled').checked = !!(s.sniff && s.sniff.enabled);
-}
-
-function parseHostLines(v) {
-  return String(v || '').split(/[\n,;]+/).map(x => x.trim().toLowerCase())
-    .map(x => x.replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
-    .filter(x => x && x.length <= 200)
-    .slice(0, 100);
-}
-
-function parseExtList(v) {
-  return String(v || '').split(/[\s,;]+/).map(x => x.trim().replace(/^\./, '').toLowerCase())
-    .filter(x => /^[a-z0-9]{1,10}$/.test(x))
-    .slice(0, 60);
-}
-
-async function ensureTakeoverPermissions(mode, sniffOn) {
-  const perms = new Set();
-  const origins = [];
-  if (mode === 'all-https') {
-    perms.add('webRequest');
-    origins.push('https://*/*');
-  }
-  if (sniffOn) {
-    perms.add('webRequest');
-    perms.add('scripting');
-    origins.push('https://*/*');
-  }
-  if (!perms.size) return true;
-  try {
-    const opt = (ext.runtime.getManifest().optional_permissions) || [];
-    if (mode === 'all-https' && opt.indexOf('webRequestBlocking') >= 0) perms.add('webRequestBlocking');
-  } catch {}
-  const req = { permissions: Array.from(perms) };
-  if (origins.length) req.origins = Array.from(new Set(origins));
-  try {
-    const ok = await ext.permissions.request(req);
-    dbg('perm', '下载接管/嗅探权限申请', { req, ok });
-    return !!ok;
-  } catch (e) {
-    dbg('perm', '下载接管/嗅探权限申请异常', String(e && e.message ? e.message : e));
-    return false;
-  }
 }
 
 $('saveTakeover').addEventListener('click', async () => {
   const prev = (state && state.settings) || {};
-  const mode = $('takeoverMode').value;
-  const sniffOn = !!$('sniffEnabled').checked;
-  if (mode === 'all-https' || sniffOn) {
-    const ok = await ensureTakeoverPermissions(mode, sniffOn);
-    if (!ok) {
-      toast('未获得所需权限，下载接管/资源嗅探未开启');
-      renderTakeoverForm();
-      return;
-    }
-  }
-  const minKb = Number($('takeoverMinKb').value);
   const patch = {
-    takeover: Object.assign({}, prev.takeover || {}, {
-      mode: mode,
-      minBytes: Number.isFinite(minKb) && minKb >= 0 ? Math.round(minKb * 1024) : 262144,
-      excludeHosts: parseHostLines($('takeoverExcludeHosts').value),
-      excludeExts: parseExtList($('takeoverExcludeExts').value),
+    privateRepoProtection: Object.assign({}, prev.privateRepoProtection || {}, {
+      enabled: !!$('privateRepoProtection').checked,
+    }),
+    pageLinks: Object.assign({}, prev.pageLinks || {}, {
+      mirrorLink: !!$('pageMirrorLink').checked,
+      clone: !!$('pageCloneLink').checked,
     }),
     contextMenu: Object.assign({}, prev.contextMenu || {}, { enabled: !!$('ctxMenuEnabled').checked }),
-    sniff: Object.assign({}, prev.sniff || {}, { enabled: sniffOn }),
   };
   const r = await send('save-settings', { patch });
   if (r && r.ok === false) { toast('保存失败：' + (r.error || '参数错误')); return; }
   await refresh();
   renderTakeoverForm();
-  toast('下载接管设置已保存' + (sniffOn ? '；刷新页面后开始嗅探' : ''));
+  toast('GitHub 页面设置已保存');
 });
 
 /* ------------------------------ 版本与更新 ------------------------------ */

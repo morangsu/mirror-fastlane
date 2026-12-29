@@ -1,4 +1,4 @@
-/* 镜像快车道 - 页面标记与点击提示 */
+/* 镜像快车道 - 页面标记、镜像链接、clone 地址与点击接管（仅 GitHub） */
 (function () {
   'use strict';
   const ext = (typeof browser !== 'undefined' && browser.runtime) ? browser : chrome;
@@ -12,11 +12,17 @@
 
   const SEL_RELEASE = 'a[href*="/releases/download/"]';
   const SEL_ARCHIVE = 'a[href^="/archive/"], a[href*="codeload.github.com"]';
+  const SEL_CLONE_INPUT = 'input[type="text"][value*="github.com/"], input[aria-label*="Clone"], input[aria-label*="克隆"]';
   const MARK_ATTR = 'data-mfl-marked';
 
-  let info = { active: false, markLinks: true, clickToast: true, codeload: false, hashAuto: false, best: null };
+  let info = {
+    active: false, markLinks: true, clickToast: true, codeload: false, hashAuto: false,
+    best: null, archive: null, clone: null, pageLinks: { mirrorLink: true, clone: true },
+    privateProtection: true, directReady: false, privateRepo: false,
+  };
   let started = false;
   let infoFlight = null;
+  let lastPrivate = null;
 
   /**
    * 向后台重取一次状态。info 原本只在页面加载时读一次：用户开着 GitHub 页面
@@ -54,11 +60,79 @@
     return el;
   }
 
+  function toast(text, kind) {
+    let box = document.getElementById('mfl-toast');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'mfl-toast';
+      document.documentElement.appendChild(box);
+    }
+    box.className = 'mfl-toast ' + (kind || '');
+    box.textContent = text;
+    box.style.opacity = '1';
+    clearTimeout(box._t);
+    box._t = setTimeout(() => { box.style.opacity = '0'; }, 2600);
+  }
+
+  async function copyText(text) {
+    const s = String(text || '');
+    if (!s) return false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(s);
+        return true;
+      }
+    } catch { /* fallthrough */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = s;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    } catch { return false; }
+  }
+
+  /* ------------------------------ 私有仓库识别 ------------------------------ */
+
+  function detectPrivateRepo() {
+    try {
+      const meta = document.querySelector('meta[name="octolytics-dimension-repository_public"]');
+      if (meta) return String(meta.getAttribute('content') || '').toLowerCase() === 'false';
+      const label = document.querySelector('[data-testid="visibility-label"], .repo-visibility, .Label');
+      if (label && /private|私有/i.test(String(label.textContent || ''))) return true;
+    } catch { /* ignore */ }
+    return false;
+  }
+
+  /** 私有仓库：告诉后台给当前标签页加会话级 allow 规则，并返回 true（不改写/不接管） */
+  function reportPrivate() {
+    const isPrivate = detectPrivateRepo();
+    if (!info.privateProtection) return isPrivate;
+    if (isPrivate !== lastPrivate) {
+      lastPrivate = isPrivate;
+      try { ext.runtime.sendMessage({ type: 'private-repo', private: isPrivate }); } catch { /* ignore */ }
+      D.log('content', '私有仓库状态变化', { private: isPrivate });
+    }
+    return isPrivate;
+  }
+
+  /* ------------------------------ 镜像链接 / 角标 ------------------------------ */
+
+  function mirrorBaseFor(kind) {
+    const m = kind === 'archive' ? info.archive : info.best;
+    return m && m.base ? m.base : '';
+  }
+
   function decorate(a, kind) {
     if (!a || a.getAttribute(MARK_ATTR)) return;
+    if (a.hasAttribute('data-mfl-direct') || (a.classList && a.classList.contains('mfl-mirror-link'))) return;
     if (!a.href) return;
     // 先判断是否真的是 GitHub 下载链接，再打标记：避免非 GitHub 链接被永久标记后不再处理
     if (!/^https:\/\/(github\.com|codeload\.github\.com)\//.test(NORM(a.href))) return;
+    const official = NORM(a.href);
     a.setAttribute(MARK_ATTR, '1');
 
     const label = kind === 'archive' ? '镜像·源码' : '镜像';
@@ -67,12 +141,33 @@
       : '将自动选择可用镜像';
     const el = pill(label, tip);
     if (a.parentNode) a.parentNode.insertBefore(el, a.nextSibling);
+
+    // 新增「镜像下载」链接（不改原链接）：供 IDM / 迅雷 / 浏览器原生下载直接抓镜像 URL
+    const pl = info.pageLinks || {};
+    if (pl.mirrorLink && !info.privateRepo) {
+      const base = mirrorBaseFor(kind);
+      const mirrorUrl = base && MFL.buildMirrorUrl ? MFL.buildMirrorUrl(base, official) : '';
+      if (mirrorUrl && a.parentNode) {
+        const dl = document.createElement('a');
+        dl.className = 'mfl-mirror-link';
+        dl.href = mirrorUrl;
+        dl.target = '_blank';
+        dl.rel = 'noopener noreferrer';
+        dl.setAttribute('data-mfl-direct', '1');
+        dl.textContent = '镜像下载';
+        dl.title = '直接走镜像下载（不经 Gopeed 校验；适合 IDM / 迅雷）';
+        el.parentNode ? el.parentNode.insertBefore(dl, el.nextSibling) : a.parentNode.insertBefore(dl, el.nextSibling);
+      }
+    }
   }
 
   function scan() {
+    info.privateRepo = reportPrivate();
     if (!info.active || !info.markLinks) return;
+    if (info.privateRepo) { clearMarks(); clearCloneBoxes(); return; }
     document.querySelectorAll(SEL_RELEASE).forEach(a => decorate(a, 'release'));
     if (info.codeload) document.querySelectorAll(SEL_ARCHIVE).forEach(a => decorate(a, 'archive'));
+    decorateClone();
   }
 
   function hasDownloads() {
@@ -84,11 +179,49 @@
   }
 
   function clearMarks() {
-    document.querySelectorAll('.mfl-badge').forEach(el => el.remove());
+    document.querySelectorAll('.mfl-badge, .mfl-mirror-link').forEach(el => el.remove());
     document.querySelectorAll('[' + MARK_ATTR + ']').forEach(el => el.removeAttribute(MARK_ATTR));
   }
 
-  // 观察器只在启用且需要标记时挂载；命中新增节点里的下载链接才重扫，不再对每次 DOM 变动全页查询
+  function clearCloneBoxes() {
+    document.querySelectorAll('.mfl-clone-box').forEach(el => el.remove());
+  }
+
+  /* ------------------------------ 镜像 clone 地址 ------------------------------ */
+
+  function decorateClone() {
+    const pl = info.pageLinks || {};
+    if (!info.active || !pl.clone || !info.clone || !info.clone.base || info.privateRepo) return;
+    let inputs = [];
+    try { inputs = Array.from(document.querySelectorAll(SEL_CLONE_INPUT)); } catch { return; }
+    for (const input of inputs) {
+      const val = String(input.value || '').trim();
+      const m = /^https:\/\/github\.com\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(val);
+      if (!m) continue;
+      const repoUrl = 'https://github.com/' + m[1] + '/' + m[2] + '.git';
+      const box = input.closest('.get-repo, .Box, .Popover-message, [data-testid="clone-popover"]') || input.parentElement;
+      if (!box || box.querySelector('.mfl-clone-box')) continue;
+      const mirrorUrl = MFL.buildMirrorUrl(info.clone.base, repoUrl);
+      const wrap = document.createElement('div');
+      wrap.className = 'mfl-clone-box';
+      const code = document.createElement('code');
+      code.textContent = mirrorUrl;
+      code.title = '镜像 clone 地址（' + (info.clone.name || info.clone.host) + '）';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = '复制镜像 clone 地址';
+      btn.addEventListener('click', ev => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        copyText(mirrorUrl).then(ok => toast(ok ? '已复制镜像 clone 地址' : '复制失败', ok ? 'ok' : 'warn'));
+      });
+      wrap.appendChild(code);
+      wrap.appendChild(btn);
+      (input.parentElement || box).insertAdjacentElement('afterend', wrap);
+    }
+  }
+
+  // 观察器只在启用且需要标记时挂载；命中新增节点里的下载链接 / clone 输入框才重扫
   let mo = null;
   function stopObserver() {
     if (mo) { mo.disconnect(); mo = null; }
@@ -96,7 +229,7 @@
   }
   function nodeHasLink(node) {
     if (!node || node.nodeType !== 1) return false;
-    const sel = linkSelector();
+    const sel = linkSelector() + ', ' + SEL_CLONE_INPUT;
     try {
       if (node.matches && node.matches(sel)) return true;
       if (node.querySelector && node.querySelector(sel)) return true;
@@ -122,7 +255,7 @@
     mo.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  /* ------------------------------- 点击提示 ------------------------------- */
+  /* ------------------------------- 点击接管 ------------------------------- */
 
   function nameOf(url) {
     try {
@@ -131,25 +264,15 @@
     } catch { return ''; }
   }
 
-  function toast(text, kind) {
-    let box = document.getElementById('mfl-toast');
-    if (!box) {
-      box = document.createElement('div');
-      box.id = 'mfl-toast';
-      document.documentElement.appendChild(box);
-    }
-    box.className = 'mfl-toast ' + (kind || '');
-    box.textContent = text;
-    box.style.opacity = '1';
-    clearTimeout(box._t);
-    box._t = setTimeout(() => { box.style.opacity = '0'; }, 2600);
-  }
-
   document.addEventListener('click', ev => {
     // 修饰键 / 非左键 / 已被阻止的点击不属于普通下载，不能接管
     if (ev.defaultPrevented || ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
     const a = ev.target && ev.target.closest ? ev.target.closest('a') : null;
     if (!a || !a.href) return;
+    // 「镜像下载」链接由浏览器/外部下载器直接抓镜像 URL，不拦截
+    if (a.getAttribute && a.getAttribute('data-mfl-direct') !== null) return;
+    // 私有仓库：不改写、不接管，交给浏览器原生下载
+    if (info.privateProtection && detectPrivateRepo()) { reportPrivate(); return; }
     // href 可能被改写成「镜像域名 + 原链」；先还原，后面一律用官方直链
     const href = NORM(a.href);
     const restored = href !== a.href;
@@ -203,6 +326,21 @@
     })();
   }, true);
 
+  /* --------------------------------- 消息 --------------------------------- */
+
+  if (ext.runtime && ext.runtime.onMessage) {
+    ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+      if (msg && msg.type === 'mfl-copy' && msg.text) {
+        copyText(String(msg.text)).then(ok => {
+          toast(ok ? '已复制镜像链接' : '复制失败', ok ? 'ok' : 'warn');
+          try { sendResponse({ ok }); } catch { /* ignore */ }
+        });
+        return true;
+      }
+      return false;
+    });
+  }
+
   /* --------------------------------- 启动 -------------------------------- */
 
   async function load() {
@@ -217,11 +355,13 @@
       D.log('content', '读扩展状态失败（后台未就绪？）', String(e && e.message ? e.message : e));
     }
     started = true;
+    info.privateRepo = reportPrivate();
 
     // 停用或关掉"标记链接"时，把之前插的徽章收回去并停掉观察器
     if (!info.active || !info.markLinks) {
       stopObserver();
       clearMarks();
+      clearCloneBoxes();
       if (!info.active) { D.log('content', '扩展未生效，不标记', info); return; }
     } else {
       startObserver();
@@ -230,7 +370,7 @@
     scan();
     D.log('content', '页面扫描', {
       active: info.active, markLinks: info.markLinks, codeload: info.codeload,
-      hashAuto: info.hashAuto, best: info.best && info.best.host,
+      hashAuto: info.hashAuto, best: info.best && info.best.host, clone: info.clone && info.clone.host,
       releaseLinks: document.querySelectorAll(SEL_RELEASE).length,
     });
     if (hasDownloads()) {
@@ -253,6 +393,7 @@
           } else {
             stopObserver();
             clearMarks();
+            clearCloneBoxes();
           }
         });
       });

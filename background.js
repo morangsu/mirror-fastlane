@@ -2,10 +2,11 @@
 'use strict';
 
 if (typeof importScripts === 'function' && typeof MFL === 'undefined') {
-  importScripts('lib/core.js', 'lib/gh-hash.js', 'lib/header-cache.js', 'lib/sniff-store.js', 'lib/debug-log.js');
+  importScripts('lib/core.js', 'lib/gh-hash.js', 'lib/debug-log.js');
 }
 
 const ext = (typeof browser !== 'undefined' && browser.runtime) ? browser : chrome;
+const IS_GECKO = (typeof navigator !== 'undefined' && /Firefox\//i.test(navigator.userAgent || ''));
 // 调试日志：正式包里 DBG 存在但 enabled=false，所有调用都是空操作
 const dbg = (area, msg, data) => { if (typeof DBG !== 'undefined') DBG.log(area, msg, data); };
 
@@ -56,7 +57,7 @@ const LIST_FETCH_BUDGET_MS = 25000;         // 整轮清单获取总预算（直
 const LIST_MAX_BYTES = 256 * 1024;          // 清单响应体上限：防恶意/异常大响应拖垮 SW
 const LIST_MAX_MIRROR_CANDIDATES = 4;       // 经镜像拉清单最多试前几个（按分数）
 // 内容脚本只允许调用这三类消息；其余配置/密钥/清单操作只允许扩展页（options/popup/verify）调用
-const CONTENT_SCRIPT_TYPES = new Set(['badge-info', 'intent', 'maybe-probe', 'sniff-candidate']);
+const CONTENT_SCRIPT_TYPES = new Set(['badge-info', 'intent', 'maybe-probe', 'private-repo']);
 const RAW_SAMPLE_WINDOW_MS = 30 * 60 * 1000;
 const RAW_PENDING_TTL_MS = 20000;           // 发起后 20s 还没结果 → 记为「无法观测」，不算进分母
 const RAW_PENDING_MAX = 40;
@@ -147,19 +148,29 @@ async function seedMirrors() {
     });
 
     const have = new Set(list.map(m => MFL.hostOf(m.base)));
+    const capByHost = new Map(builtin.map(x => [MFL.hostOf(x.base), MFL.normalizeCapabilities(x.raw.capabilities)]));
+    let capsChanged = false;
+    const updated = list.map(m => {
+      const caps = capByHost.get(MFL.hostOf(m.base));
+      if (!caps) return m;
+      if (JSON.stringify(MFL.normalizeCapabilities(m.capabilities)) === JSON.stringify(caps)) return m;
+      capsChanged = true;
+      return Object.assign({}, m, { capabilities: caps });
+    });
     const adds = [];
     builtin.forEach(({ raw: m, base }) => {
       const h = MFL.hostOf(base);
       if (!h || have.has(h) || removed[h]) return;
       have.add(h);
       adds.push({
-        id: MFL.uniqueMirrorId(list.concat(adds), base),
+        id: MFL.uniqueMirrorId(updated.concat(adds), base),
         name: m.name || h,
         base,
         enabled: true,
         source: 'builtin',
         note: m.note || '',
         seedKbps: m.seedKbps || 0,
+        capabilities: MFL.normalizeCapabilities(m.capabilities),
         healthy: true,
         permitted: false,
         stats: { kbps: 0, ttfb: 0, failures: 0, lastProbe: 0, lastError: '' },
@@ -169,8 +180,9 @@ async function seedMirrors() {
     });
 
     if (tombChanged) await ext.storage.local.set({ [K.removedBuiltin]: removed });
-    dbg('seed', '内置清单补齐', { builtin: builtin.length, existing: list.length, added: adds.length });
-    return adds.length ? list.concat(adds) : undefined;
+    dbg('seed', '内置清单补齐', { builtin: builtin.length, existing: list.length, added: adds.length, capsChanged });
+    if (adds.length) return updated.concat(adds);
+    return capsChanged ? updated : undefined;
   });
 }
 
@@ -1197,8 +1209,7 @@ async function syncAlarmResult(want) {
 async function resultPollingWanted(settings) {
   const s = settings || await getSettings();
   const hashOn = !!(s.hash && s.hash.enabled && s.hash.auto);
-  const genericOn = !!(s.takeover && s.takeover.mode === 'all-https') || !!(s.sniff && s.sniff.enabled);
-  if (!hashOn && !genericOn) return false;
+  if (!hashOn) return false;
   return !!(await clientSecret()).trim();
 }
 
@@ -1273,8 +1284,14 @@ async function createVerifyTask(rawUrl, name) {
   const chosen = isArchive ? (picked && picked.archive) : (picked && picked.primary);
   const base = chosen && MFL.normalizeBase(chosen.base);
   const finalUrl = base ? base + '/' + url : url;
+  // 候选镜像列表供本机服务在 Gopeed 任务失败时自动换源重试（按健康分排序，最多 6 个）
+  const mirrorBases = (picked.ranked || [])
+    .map(m => MFL.normalizeBase(m.base))
+    .filter(Boolean)
+    .filter((b, i, arr) => arr.indexOf(b) === i)
+    .slice(0, 6);
   const payload = {
-    finalUrl, name: finalName, expected: expected || '', source,
+    finalUrl, originUrl: url, mirrors: mirrorBases, name: finalName, expected: expected || '', source,
     repo: meta.repo, tag: meta.tag, assetId: meta.assetId, size: meta.size, ts: Date.now(),
   };
   const ctrl = new AbortController();
@@ -1455,6 +1472,7 @@ const handlers = {
         enabled: true,
         source: 'user',
         note: '',
+        capabilities: MFL.normalizeCapabilities(msg.capabilities),
         healthy: true,
         permitted: await hasPermission(base),   // 以浏览器真实状态为准，不写死
         stats: { kbps: 0, ttfb: 0, failures: 0, lastProbe: 0, lastError: '' },
@@ -1579,8 +1597,8 @@ const handlers = {
     const settings = await getSettings();
     const active = await isActiveNow(settings);
     const mirrors = await getMirrors();
-    const best = mirrors.filter(m => m.enabled && m.healthy)
-      .sort((a, b) => (b.score || 0) - (a.score || 0))[0] || null;
+    const picked = MFL.chooseMirrors(mirrors, settings);
+    const slim = m => m ? { name: m.name, host: MFL.hostOf(m.base), base: MFL.normalizeBase(m.base) } : null;
     return {
       active,
       markLinks: settings.markLinks,
@@ -1593,7 +1611,11 @@ const handlers = {
         auto: !!(settings.hash && settings.hash.auto),
         hasToken: !!String(settings.token || '').trim(),
       },
-      best: best ? { name: best.name, host: MFL.hostOf(best.base) } : null,
+      best: slim(picked.primary),
+      archive: slim(picked.archive),
+      clone: slim(picked.clone),
+      pageLinks: Object.assign({ mirrorLink: true, clone: true }, settings.pageLinks || {}),
+      privateProtection: !(settings.privateRepoProtection && settings.privateRepoProtection.enabled === false),
       directReady: !!(await getDirectStatus() || {}).ready,
     };
   },
@@ -1646,52 +1668,20 @@ const handlers = {
     return Object.assign({ ok: true }, await getHashStatus());
   },
 
-  /* ------------------------- 通用下载接管 / 嗅探 ------------------------- */
+  /* ------------------------- 私有仓库保护 / 任务中心 ------------------------- */
 
-  'sniff-candidate': async (msg, sender) => {
-    const s = cachedSettings || await loadSettingsCached();
-    if (!s || !(s.sniff && s.sniff.enabled)) return { ok: false, reason: 'sniff-disabled' };
-    const tabId = (sender && sender.tab && sender.tab.id !== undefined) ? sender.tab.id : (msg && msg.tabId);
-    if (tabId === undefined || tabId === null) return { ok: false };
-    const r = await addSniffCandidate(Object.assign({}, msg || {}, { tabId: tabId }));
-    return { ok: !!r, id: r && r.id };
-  },
-
-  'sniff-list': async msg => {
-    await hydrateSniff();
+  'private-repo': async (msg, sender) => {
+    const tabId = sender && sender.tab && sender.tab.id;
     const settings = await getSettings();
-    const tabId = Number(msg && msg.tabId);
-    const enabled = !!(settings.sniff && settings.sniff.enabled);
-    const candidates = Number.isFinite(tabId) && tabId >= 0 ? sniffStore.list(tabId) : [];
-    return { ok: true, enabled: enabled, candidates: candidates };
+    const protect = !(settings.privateRepoProtection && settings.privateRepoProtection.enabled === false);
+    const want = !!(msg && msg.private === true) && protect;
+    await setPrivateRepoRule(tabId, want);
+    return { ok: true, private: want };
   },
 
-  'sniff-download': async msg => {
-    await hydrateSniff();
-    const id = String((msg && msg.id) || '');
-    const cand = sniffStore.get(id);
-    if (!cand) return { ok: false, reason: 'not-found' };
-    const headers = headerCache.takeByUrl(cand.url) || {};
-    if (!headers.referer && !headers.Referer && cand.pageUrl) headers.Referer = cand.pageUrl;
-    const r = await dispatchGeneric({
-      url: cand.url,
-      name: cand.fileName || MFL.fileNameFromUrl(cand.url),
-      size: cand.size > 0 ? cand.size : 0,
-      referer: cand.pageUrl || '',
-      headers: headers,
-      source: 'sniffer',
-    });
-    return r;
-  },
+  'tasks': async () => await fetchTasks(),
 
-  'sniff-clear': async msg => {
-    await hydrateSniff();
-    const tabId = Number(msg && msg.tabId);
-    if (Number.isFinite(tabId) && tabId >= 0) sniffStore.clearTab(tabId);
-    else sniffStore.clearAll();
-    scheduleSniffPersist();
-    return { ok: true };
-  },
+  'task-action': async msg => await taskAction(msg),
 
   'maybe-probe': async () => {
     const settings = await getSettings();
@@ -1707,7 +1697,7 @@ const handlers = {
 };
 
 // 轮询类消息每隔几秒就来一次，记进日志只会淹没真正的操作
-const QUIET_MSG = new Set(['get-state', 'hash-state', 'badge-info', 'maybe-probe', 'sync-alarms', 'poll-outbox', 'direct-status', 'sniff-list', 'sniff-candidate']);
+const QUIET_MSG = new Set(['get-state', 'hash-state', 'badge-info', 'maybe-probe', 'sync-alarms', 'poll-outbox', 'direct-status', 'tasks']);
 
 function briefResult(r) {
   if (!r || typeof r !== 'object') return { value: r };
@@ -2091,7 +2081,7 @@ if (ext.downloads && ext.downloads.onChanged) {
   });
 }
 
-/* ====================== 通用下载接管与资源嗅探 ====================== */
+/* ====================== GitHub 页面增强 / 私有仓库保护 / 任务中心 ====================== */
 
 // 设置内存快照 + 冷启动共享加载 Promise：SW 被回收后第一次事件可能早于 bootstrap 完成，
 // 事件回调必须能 await 设置而不是看到 null 就放弃。
@@ -2125,49 +2115,6 @@ function withSettings(fn) {
   }
   loadSettingsCached().then(fn).catch(() => {});
 }
-const headerCache = MFLHeaderCache.createHeaderCache({ ttlMs: 60000, maxEntries: 160 });
-const sniffStore = MFLSniffStore.createSniffStore({ maxPerTab: 50, ttlMs: 30 * 60 * 1000 });
-const SNIFF_SESSION_KEY = 'mflSniffCandidates';
-const CTX_MENU_SESSION_KEY = 'mflContextMenuState';
-const SNIFF_BRIDGE_ID = 'mfl-sniff-bridge';
-const ownDownloadIds = new Set();
-const recentDispatches = new Map();
-const sniffSeen = new Map();
-let sniffPersistTimer = null;
-let sniffHydrated = false;
-let sniffHydratePromise = null;
-let sniffScriptsState = 'unknown';
-let contextMenuWanted = null;
-let takeoverWatchersOn = false;
-let firefoxBlockingHandler = null;
-const IS_GECKO = (typeof navigator !== 'undefined' && /Firefox\//i.test(navigator.userAgent || ''));
-const SNIFF_NET_TYPES = ['media', 'xmlhttprequest', 'object', 'other'];
-
-function baseNameOf(p) {
-  return String(p || '').split(/[\\/]/).pop() || '';
-}
-
-function claimDispatch(url, windowMs) {
-  const key = MFLHeaderCache.keyOf(url);
-  if (!key) return false;
-  const now = Date.now();
-  for (const pair of recentDispatches) if (now - pair[1] > 15000) recentDispatches.delete(pair[0]);
-  const prev = recentDispatches.get(key);
-  if (prev && now - prev < (windowMs || 8000)) return false;
-  recentDispatches.set(key, now);
-  return true;
-}
-
-function sniffSeenRecently(key) {
-  const now = Date.now();
-  const t = sniffSeen.get(key);
-  if (t && now - t < 3000) return true;
-  sniffSeen.set(key, now);
-  if (sniffSeen.size > 300) {
-    for (const pair of sniffSeen) if (now - pair[1] > 15000) sniffSeen.delete(pair[0]);
-  }
-  return false;
-}
 
 async function notifyUser(title, body) {
   try {
@@ -2184,265 +2131,74 @@ async function notifyUser(title, body) {
   } catch { /* ignore */ }
 }
 
-/** 通用下载：POST /dispatch { kind: 'generic', ... }；失败返回 fallback 供调用方恢复浏览器下载 */
-async function dispatchGeneric(opts) {
-  const o = opts || {};
-  const url = String(o.url || '').trim();
-  if (!/^https:\/\//i.test(url)) return { ok: false, reason: 'bad-url' };
-  let u;
-  try { u = new URL(url); } catch { return { ok: false, reason: 'bad-url' }; }
-  if (u.username || u.password) return { ok: false, reason: 'bad-url' };
-  const st = await getDirectStatus();
-  if (!st || st.ready !== true) return { ok: false, fallback: true, reason: 'local-service-not-ready' };
-  const caps = Array.isArray(st.capabilities) ? st.capabilities : [];
-  if (caps.indexOf('dispatch-generic') < 0) return { ok: false, fallback: true, reason: 'service-too-old' };
+/* ------------------------- 私有仓库保护（会话级 DNR allow） ------------------------- */
 
-  const rawHeaders = Object.assign({}, o.headers || {});
-  if (o.referer && !rawHeaders.Referer && !rawHeaders.referer) rawHeaders.Referer = String(o.referer);
-  const headers = MFL.sanitizeDispatchHeaders(rawHeaders);
-  const name = String(o.name || MFL.fileNameFromUrl(url) || '').slice(0, 200);
-  const payload = {
-    kind: 'generic',
-    finalUrl: url,
-    name: name,
-    headers: headers,
-    source: String(o.source || 'downloads-api').slice(0, 32),
-    size: Number.isFinite(Number(o.size)) ? Number(o.size) : 0,
-    ts: Date.now(),
-  };
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 25000);
+const privateRuleTabs = new Set();
+
+async function setPrivateRepoRule(tabId, on) {
+  const dnr = ext.declarativeNetRequest;
+  if (!dnr || !dnr.updateSessionRules) return;
+  const n = Number(tabId);
+  if (!Number.isInteger(n) || n < 0) return;
+  const id = MFL.privateRepoRuleId(n);
+  if (!id) return;
+  const add = on ? MFL.buildPrivateRepoAllowRule(n) : null;
+  if (on) privateRuleTabs.add(n); else privateRuleTabs.delete(n);
   try {
-    const r = await fetch((await directHost()) + '/dispatch', {
-      method: 'POST',
-      headers: await directHeaders(),
-      body: JSON.stringify(payload),
-      signal: ctrl.signal, cache: 'no-store', credentials: 'omit',
-    });
-    clearTimeout(timer);
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok || !j.taskId) throw new Error(j.error || ('HTTP ' + r.status));
-    await ext.storage.local.set({ lastTask: { name: name, at: Date.now(), ok: true, taskId: j.taskId, generic: true } });
-    await syncAlarmResult(true);
-    dbg('generic', 'dispatch 成功', { taskId: j.taskId, name: name, source: payload.source, headers: Object.keys(headers) });
-    return { ok: true, dispatched: true, taskId: j.taskId, name: name };
+    await dnr.updateSessionRules({ removeRuleIds: [id], addRules: add ? [add] : [] });
+    dbg('private', on ? '已为标签页启用私有仓库放行规则' : '已移除私有仓库放行规则', { tabId: n });
   } catch (e) {
-    clearTimeout(timer);
-    const why = String(e && e.message ? e.message : e);
-    dbg('generic', 'dispatch 失败', { why: why, source: payload.source });
-    return { ok: false, fallback: true, reason: why };
+    dbg('private', '会话规则更新失败', String(e && e.message ? e.message : e));
   }
 }
 
-/** Chrome / Edge：downloads 事件接管 → pause → /dispatch → cancel+erase / 失败 resume */
-async function takeoverDownloadById(id) {
-  if (ownDownloadIds.has(id)) return;
-  let item;
+async function clearAllPrivateRules() {
+  for (const t of Array.from(privateRuleTabs)) await setPrivateRepoRule(t, false);
+}
+
+/* --------------------------------- 任务中心 -------------------------------- */
+
+async function fetchTasks() {
+  const st = await getDirectStatus();
+  if (!st || st.ready !== true) return { ok: false, reason: 'local-service-not-ready', tasks: [], results: [] };
+  const caps = Array.isArray(st.capabilities) ? st.capabilities : [];
+  if (caps.indexOf('tasks') < 0) return { ok: false, reason: 'service-too-old', tasks: [], results: [] };
   try {
-    const arr = await ext.downloads.search({ id: id });
-    item = arr && arr[0];
-  } catch { return; }
-  if (!item) return;
-  const settings = cachedSettings || await loadSettingsCached();
-  if (!settings) return;
-  if (!(await isActiveNow(settings))) return;
-  const url = String(item.finalUrl || item.url || '');
-  const name = baseNameOf(item.filename) || MFL.fileNameFromUrl(url);
-  const size = Number(item.totalBytes || item.fileSize || -1);
-  const verdict = MFL.shouldTakeoverDownload({ url: url, filename: name, mime: item.mime || '', size: size }, settings);
-  if (!verdict.take) return;
-  if (!claimDispatch(url)) return;
-
-  let paused = false;
-  try { await ext.downloads.pause(id); paused = true; } catch { /* ignore */ }
-  try {
-    const arr2 = await ext.downloads.search({ id: id });
-    const it2 = arr2 && arr2[0];
-    if (it2) {
-      const size2 = Number(it2.totalBytes || it2.fileSize || -1);
-      const minB = Number((settings.takeover && settings.takeover.minBytes) || 0);
-      if (size2 > 0 && minB > 0 && size2 < minB) {
-        if (paused) { try { await ext.downloads.resume(id); } catch { /* ignore */ } }
-        return;
-      }
-    }
-  } catch { /* ignore */ }
-
-  const headers = headerCache.takeByUrl(url) || {};
-  if (!headers.referer && !headers.Referer && item.referrer) headers.Referer = item.referrer;
-  const res = await dispatchGeneric({
-    url: url, name: name, size: size > 0 ? size : 0,
-    referer: item.referrer || '',
-    headers: headers, source: 'downloads-api',
-  });
-  if (res && res.ok) {
-    ownDownloadIds.add(id);
-    try { await ext.downloads.cancel(id); } catch { /* ignore */ }
-    try { await ext.downloads.erase({ id: id }); } catch { /* ignore */ }
-    setTimeout(() => ownDownloadIds.delete(id), 30000);
-    notifyUser('已交给 Gopeed 下载', name || url);
-  } else {
-    if (paused) { try { await ext.downloads.resume(id); } catch { /* ignore */ } }
-    dbg('takeover', '接管失败，恢复浏览器下载', { url: url.slice(0, 140), reason: res && res.reason });
-  }
-}
-if (ext.downloads && ext.downloads.onCreated) {
-  ext.downloads.onCreated.addListener(item => {
-    if (!item || item.id === undefined) return;
-    if (ownDownloadIds.has(item.id)) return;
-    // 不依赖内存快照：SW 冷启动时交给 takeoverDownloadById 内部 await 设置
-    takeoverDownloadById(item.id).catch(e => dbg('takeover', 'downloads 接管异常', String(e && e.message ? e.message : e)));
-  });
-}
-
-/* ------------------------ 请求头捕获与 Firefox 接管 ------------------------ */
-
-function sniffableRequestUrl(url) {
-  try {
-    const u = new URL(String(url));
-    if (u.protocol !== 'https:') return false;
-    if (MFL.isPrivateHostLiteral(u.hostname)) return false;
-    return !!MFL.sniffTypeFromUrl(url);
-  } catch { return false; }
-}
-
-function normalizeEventHeaders(list) {
-  const out = {};
-  if (!Array.isArray(list)) return out;
-  for (const h of list) {
-    if (!h || !h.name) continue;
-    const k = String(h.name).toLowerCase();
-    if (k === 'cookie' || k === 'referer' || k === 'authorization' || k === 'user-agent' ||
-        k === 'accept' || k === 'accept-language') {
-      if (!(k in out)) out[k] = String(h.value === undefined ? '' : h.value);
-    }
-  }
-  return out;
-}
-
-/** Firefox：阻塞式 onHeadersReceived；成功交给 Gopeed 时取消浏览器下载，失败放行（支持返回 Promise） */
-function firefoxOnHeaders(details) {
-  return (async () => {
-    const settings = cachedSettings || await loadSettingsCached();
-    if (!settings) return {};
-    if (!(await isActiveNow(settings))) return {};
-    const v = MFL.shouldTakeoverResponse(details, settings);
-    if (!v.take) return {};
-    if (!claimDispatch(details.url)) return {};
-    const headers = headerCache.consumeByRequest(details.requestId) || headerCache.takeByUrl(details.url) || {};
-    if (!headers.referer && !headers.Referer && details.originUrl && details.originUrl.startsWith("https://")) {
-      headers.Referer = details.originUrl;
-    }
-    const r = await dispatchGeneric({
-      url: details.url,
-      name: v.fileName,
-      size: v.size > 0 ? v.size : 0,
-      referer: details.originUrl || "",
-      headers: headers,
-      source: "webrequest",
+    const r = await fetch((await directHost()) + '/tasks', {
+      headers: await directHeaders(), cache: 'no-store', credentials: 'omit',
     });
-    return (r && r.ok) ? { cancel: true } : {};
-  })().catch(() => ({}));
-}
-
-function ensureTakeoverWatchers() {
-  const WR = ext.webRequest;
-  if (!WR) return;
-  if (!takeoverWatchersOn && WR.onBeforeSendHeaders) {
-    const captureTypes = ['main_frame'].concat(SNIFF_NET_TYPES);
-    const onSend = details => {
-      const isMain = details.type === 'main_frame';
-      const h = normalizeEventHeaders(details.requestHeaders);
-      if (!Object.keys(h).length) return;
-      withSettings(s => {
-        const sniffOn = !!(s.sniff && s.sniff.enabled);
-        const allHttps = !!(s.takeover && s.takeover.mode === 'all-https');
-        if (!sniffOn && !allHttps) return;
-        if (isMain) {
-          if (!allHttps) return;
-        } else if (!sniffOn) {
-          return;
-        }
-        // 嗅探开启时记录全部网络型候选请求（含 MIME 才识别出的无扩展名资源），
-        // 只在内存保存 60 秒、上限 160 条，并在 /dispatch 时按 URL 消费一次。
-        headerCache.put(details.requestId, details.url, h);
-      });
-    };
-    let sendOk = false;
-    if (IS_GECKO) {
-      try {
-        WR.onBeforeSendHeaders.addListener(onSend, { urls: ['https://*/*'], types: captureTypes }, ['requestHeaders']);
-        sendOk = true;
-      } catch (e) { dbg('takeover', '注册 onBeforeSendHeaders 失败', String(e && e.message ? e.message : e)); }
-    } else {
-      try {
-        WR.onBeforeSendHeaders.addListener(onSend, { urls: ['https://*/*'], types: captureTypes }, ['requestHeaders', 'extraHeaders']);
-        sendOk = true;
-      } catch (e) {
-        try {
-          WR.onBeforeSendHeaders.addListener(onSend, { urls: ['https://*/*'], types: captureTypes }, ['requestHeaders']);
-          sendOk = true;
-        } catch (e2) { dbg('takeover', '注册 onBeforeSendHeaders 失败', String(e2 && e2.message ? e2.message : e2)); }
-      }
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j || j.ok === false) {
+      return { ok: false, reason: (j && (j.error || j.reason)) || ('HTTP ' + r.status), tasks: [], results: [] };
     }
-
-    if (WR.onBeforeRequest) {
-      WR.onBeforeRequest.addListener(details => {
-        if (details.tabId === undefined || details.tabId < 0) return;
-        if (!sniffableRequestUrl(details.url) || sniffSeenRecently(details.url)) return;
-        withSettings(s => {
-          if (!s.sniff || !s.sniff.enabled) return;
-          addSniffCandidate({ url: details.url, tabId: details.tabId, from: 'net' }).catch(() => {});
-        });
-      }, { urls: ['https://*/*'], types: SNIFF_NET_TYPES });
-    }
-
-    if (WR.onHeadersReceived) {
-      WR.onHeadersReceived.addListener(details => {
-        if (details.tabId === undefined || details.tabId < 0) return;
-        withSettings(s => {
-          if (!s.sniff || !s.sniff.enabled) return;
-          const h = MFL.headersToLowerMap(details.responseHeaders);
-          const mime = String(h['content-type'] || '').split(';')[0].trim().toLowerCase();
-          if (mime === 'video/mp2t' || mime === 'video/iso.segment') return;
-          // 分片请求（Content-Range）不作为候选，避免把分段挤出真正的媒体主文件
-          if (h['content-range']) return;
-          const ext = MFL.extOfUrl(details.url);
-          if (ext === 'm4s' || ext === 'ts' || ext === 'm4f' || ext === 'm4i') return;
-          const kind = MFL.sniffTypeFromMime(mime) || MFL.sniffTypeFromUrl(details.url);
-          if (!kind) return;
-          const size = Number(h['content-length'] || -1);
-          // 仅 MIME 识别出的音视频：过小响应通常是分片，跳过（扩展名明确的容器由 onBeforeRequest 记录）
-          if ((kind === 'video' || kind === 'audio') && size > 0 && size < 1024 * 1024) return;
-          if (sniffSeenRecently(details.url + '|mime')) return;
-          const cd = MFL.parseContentDisposition(h['content-disposition'] || '');
-          addSniffCandidate({
-            url: details.url, tabId: details.tabId, kind: kind, mime: mime,
-            size: size > 0 ? size : -1, fileName: cd, from: 'net',
-          }).catch(() => {});
-        });
-      }, { urls: ['https://*/*'], types: SNIFF_NET_TYPES });
-    }
-    if (sendOk) takeoverWatchersOn = true;
-  }
-  // Firefox 阻塞式 onHeadersReceived：先移除旧监听再按当前权限重挂，避免权限变化导致重复注册
-  if (IS_GECKO && WR.onHeadersReceived) {
-    if (firefoxBlockingHandler) {
-      try { WR.onHeadersReceived.removeListener(firefoxBlockingHandler); } catch { /* ignore */ }
-      firefoxBlockingHandler = null;
-    }
-    try {
-      WR.onHeadersReceived.addListener(firefoxOnHeaders, { urls: ['https://*/*'], types: ['main_frame'] }, ['blocking', 'responseHeaders']);
-      firefoxBlockingHandler = firefoxOnHeaders;
-      dbg('takeover', '已注册 Firefox 阻塞式下载接管');
-    } catch (e) {
-      dbg('takeover', 'Firefox 阻塞式接管不可用，将退回 downloads 接管', String(e && e.message ? e.message : e));
-    }
+    return j;
+  } catch (e) {
+    return { ok: false, reason: String(e && e.message ? e.message : e), tasks: [], results: [] };
   }
 }
-ensureTakeoverWatchers();
 
-/* -------------------------------- 右键菜单 -------------------------------- */
+async function taskAction(msg) {
+  const id = String((msg && msg.id) || '').trim();
+  const action = String((msg && msg.action) || '').trim().toLowerCase();
+  if (!id || ['pause', 'continue', 'cancel'].indexOf(action) < 0) return { ok: false, reason: 'bad-request' };
+  try {
+    const r = await fetch((await directHost()) + '/tasks/action', {
+      method: 'POST', headers: await directHeaders(),
+      body: JSON.stringify({ id, action }), cache: 'no-store', credentials: 'omit',
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j || j.ok === false) return { ok: false, reason: (j && (j.error || j.reason)) || ('HTTP ' + r.status) };
+    return j;
+  } catch (e) {
+    return { ok: false, reason: String(e && e.message ? e.message : e) };
+  }
+}
+
+/* ------------------------------ 右键菜单（GitHub） ------------------------------ */
+
+const CTX_COPY_MIRROR = 'mfl-copy-mirror';
+const CTX_DOWNLOAD_GH = 'mfl-download-gh';
+let contextMenuWanted = null;
 
 function removeAllContextMenus() {
   return new Promise(resolve => {
@@ -2457,238 +2213,102 @@ function removeAllContextMenus() {
   });
 }
 
+function i18nText(key, fallback) {
+  try {
+    const m = ext.i18n && ext.i18n.getMessage && ext.i18n.getMessage(key);
+    if (m) return m;
+  } catch { /* ignore */ }
+  return fallback;
+}
+
+function createMenu(item) {
+  try {
+    if (IS_GECKO) {
+      const p = ext.contextMenus.create(item);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } else {
+      ext.contextMenus.create(item, () => { void (ext.runtime.lastError); });
+    }
+  } catch { /* ignore */ }
+}
+
 async function setupContextMenu(settings) {
   if (!ext.contextMenus) return;
   const want = !!(settings.contextMenu && settings.contextMenu.enabled);
-  const wantState = want ? 'on' : 'off';
-  let prev = null;
-  try {
-    const area = sniffSessionArea();
-    if (area) {
-      const o = await area.get(CTX_MENU_SESSION_KEY);
-      prev = o && o[CTX_MENU_SESSION_KEY];
-    }
-  } catch { /* ignore */ }
-  if (prev === wantState) { contextMenuWanted = want; return; }
-  if (contextMenuWanted === want) {
-    // 同一 SW 实例内正在/已经应用：只补写会话标记，避免重复 removeAll/create
-    try { const area = sniffSessionArea(); if (area) await area.set({ [CTX_MENU_SESSION_KEY]: wantState }); } catch { /* ignore */ }
-    return;
-  }
+  if (contextMenuWanted === want) return;
   contextMenuWanted = want;
   await removeAllContextMenus();
-  if (want) {
-    let title = '用 Mirror Fastlane 下载（Gopeed）';
-    try {
-      const m = ext.i18n && ext.i18n.getMessage && ext.i18n.getMessage('ctxDownload');
-      if (m) title = m;
-    } catch { /* ignore */ }
-    try {
-      if (IS_GECKO) {
-        const p = ext.contextMenus.create({ id: 'mfl-download', title: title, contexts: ['link', 'video', 'audio', 'image'] });
-        if (p && typeof p.catch === 'function') p.catch(() => {});
-      } else {
-        ext.contextMenus.create({ id: 'mfl-download', title: title, contexts: ['link', 'video', 'audio', 'image'] }, () => { void (ext.runtime.lastError); });
-      }
-    } catch { /* ignore */ }
-  }
-  try {
-    const area = sniffSessionArea();
-    if (area) await area.set({ [CTX_MENU_SESSION_KEY]: wantState });
-  } catch { /* ignore */ }
+  if (!want) return;
+  createMenu({ id: CTX_COPY_MIRROR, title: i18nText('ctxCopyMirror', '复制镜像链接（GitHub）'), contexts: ['link'] });
+  createMenu({ id: CTX_DOWNLOAD_GH, title: i18nText('ctxDownloadGh', '用镜像快车道下载（Gopeed）'), contexts: ['link'] });
 }
-async function handleContextDownload(info) {
-  const raw = String((info && (info.linkUrl || info.srcUrl)) || '');
-  if (!/^https:\/\//i.test(raw)) {
-    notifyUser('无法下载', '仅支持 https 链接；blob:/data: 资源无法直接交给 Gopeed');
+
+/** 给定 GitHub 下载链接，返回当前最佳镜像 URL（release / archive / raw 各走各的能力） */
+async function mirrorUrlFor(raw) {
+  const url = MFL.normalizeGitHubUrl(String(raw || ''));
+  const isRelease = /^https:////github/.com//[^/]+//[^/]+//releases//download///.test(url);
+  const isArchive = /^https:////(codeload/.github/.com//|github/.com//[^/]+//[^/]+//archive//)/.test(url);
+  const isRaw = /^https:////raw/.githubusercontent/.com///.test(url);
+  if (!isRelease && !isArchive && !isRaw) return { ok: false, reason: 'not-github-download' };
+  const settings = await getSettings();
+  const mirrors = await getMirrors();
+  const picked = MFL.chooseMirrors(mirrors, settings);
+  let m = null;
+  if (isArchive) m = picked.archive;
+  else if (isRaw) m = MFL.pickRawMirrors(mirrors, 1)[0] || null;
+  else m = picked.primary;
+  if (!m) return { ok: false, reason: 'no-mirror' };
+  return { ok: true, url: MFL.buildMirrorUrl(m.base, url), mirror: m.name || MFL.hostOf(m.base) };
+}
+
+async function handleContextMenuClick(info, tab) {
+  const raw = String((info && info.linkUrl) || '');
+  if (!raw) return;
+  if (info.menuItemId === CTX_COPY_MIRROR) {
+    const r = await mirrorUrlFor(raw);
+    if (!r.ok) {
+      notifyUser('无法复制镜像链接', r.reason === 'not-github-download' ? '仅支持 GitHub release / archive / raw 链接' : '没有可用镜像');
+      return;
+    }
+    let sent = false;
+    try {
+      if (tab && tab.id !== undefined) {
+        await ext.tabs.sendMessage(tab.id, { type: 'mfl-copy', text: r.url });
+        sent = true;
+      }
+    } catch { sent = false; }
+    if (!sent) notifyUser('复制镜像链接', r.url);
     return;
   }
-  const headers = {};
-  if (info && info.pageUrl) headers.Referer = info.pageUrl;
-  const res = await dispatchGeneric({
-    url: raw,
-    name: MFL.fileNameFromUrl(raw),
-    referer: (info && info.pageUrl) || '',
-    headers: headers,
-    source: 'context-menu',
-  });
-  if (res && res.ok) notifyUser('已交给 Gopeed 下载', (res && res.name) || raw);
-  else notifyUser('未能交给 Gopeed', (res && res.reason) || '本机服务未就绪或版本过旧');
+  if (info.menuItemId === CTX_DOWNLOAD_GH) {
+    const r = await createVerifyTask(raw, MFL.fileNameFromUrl(raw));
+    if (r && r.ok) notifyUser('已交给 Gopeed 下载', r.name || MFL.fileNameFromUrl(raw));
+    else notifyUser('未能交给 Gopeed', (r && r.reason) || '请确认已开启哈希校验并安装本机服务');
+  }
 }
+
 if (ext.contextMenus && ext.contextMenus.onClicked) {
-  ext.contextMenus.onClicked.addListener(info => {
-    if (!info || info.menuItemId !== 'mfl-download') return;
-    handleContextDownload(info).catch(e => dbg('context', '右键下载异常', String(e && e.message ? e.message : e)));
+  ext.contextMenus.onClicked.addListener((info, tab) => {
+    handleContextMenuClick(info, tab).catch(e => dbg('context', '右键菜单异常', String(e && e.message ? e.message : e)));
   });
-}
-
-/* ------------------------------- 资源嗅探 ------------------------------- */
-
-function sniffSessionArea() {
-  try { return (ext.storage && ext.storage.session) ? ext.storage.session : null; } catch { return null; }
-}
-
-function scheduleSniffPersist() {
-  if (sniffPersistTimer) return;
-  sniffPersistTimer = setTimeout(async () => {
-    sniffPersistTimer = null;
-    try {
-      const area = sniffSessionArea();
-      if (area) await area.set({ [SNIFF_SESSION_KEY]: sniffStore.serialize() });
-    } catch { /* storage.session 不可用时仅保留内存 */ }
-  }, 400);
-}
-
-function hydrateSniff() {
-  if (sniffHydrated) return Promise.resolve();
-  if (!sniffHydratePromise) {
-    sniffHydratePromise = (async () => {
-      try {
-        const area = sniffSessionArea();
-        if (area) {
-          const o = await area.get(SNIFF_SESSION_KEY);
-          const arr = o && o[SNIFF_SESSION_KEY];
-          if (Array.isArray(arr) && arr.length) sniffStore.hydrate(arr);
-        }
-      } catch { /* ignore */ }
-      sniffHydrated = true;
-    })();
-  }
-  return sniffHydratePromise;
-}
-
-async function addSniffCandidate(c) {
-  await hydrateSniff();
-  const raw = c || {};
-  const cls = MFL.classifySniffCandidate(raw);
-  const kind = (cls.ok && cls.type) || String(raw.kind || '');
-  if (!kind) return null;
-  if (!cls.ok) {
-    const url = String(raw.url || '').trim();
-    if (!/^https:\/\//i.test(url) || url.length > 4096) return null;
-    try {
-      const u = new URL(url);
-      if (u.username || u.password || MFL.isPrivateHostLiteral(u.hostname)) return null;
-    } catch { return null; }
-  }
-  const tabId = Number(raw.tabId);
-  if (!Number.isFinite(tabId) || tabId < 0) return null;
-  const fileName = String(raw.fileName || cls.fileName || '').slice(0, 200);
-  const size = Number(raw.size);
-  const r = sniffStore.add({
-    url: raw.url, tabId: tabId, kind: kind,
-    mime: String(raw.mime || '').slice(0, 120),
-    size: Number.isFinite(size) ? size : -1,
-    fileName: fileName,
-    pageUrl: String(raw.pageUrl || '').slice(0, 2048),
-    pageTitle: String(raw.pageTitle || '').slice(0, 200),
-    from: String(raw.from || 'net').slice(0, 12),
-  }, Date.now());
-  if (r && r.id) {
-    scheduleSniffPersist();
-    return r;
-  }
-  return null;
-}
-
-async function sniffRegisteredIds(scripting) {
-  if (!scripting || !scripting.getRegisteredContentScripts) return null;
-  let list;
-  try { list = await scripting.getRegisteredContentScripts({ ids: [SNIFF_BRIDGE_ID] }); }
-  catch {
-    try { list = await scripting.getRegisteredContentScripts(); } catch { return null; }
-  }
-  if (!Array.isArray(list)) return null;
-  return new Set(list.map(x => x && x.id).filter(Boolean));
-}
-
-async function syncSniffScripts(settings) {
-  const want = !!(settings.sniff && settings.sniff.enabled);
-  const scripting = ext.scripting;
-  if (!scripting || !scripting.registerContentScripts) {
-    sniffScriptsState = 'unavailable';
-    return false;
-  }
-  if (!want) {
-    const reg = await sniffRegisteredIds(scripting);
-    if (reg === null || reg.has(SNIFF_BRIDGE_ID)) {
-      if (scripting.unregisterContentScripts) {
-        try { await scripting.unregisterContentScripts({ ids: [SNIFF_BRIDGE_ID] }); } catch { /* ignore */ }
-      }
-    }
-    if (sniffScriptsState === 'on') dbg('sniff', '已注销嗅探内容脚本');
-    sniffScriptsState = 'off';
-    return false;
-  }
-  let hasPerm = false;
-  try {
-    hasPerm = !!await ext.permissions.contains({ permissions: ['scripting', 'webRequest'], origins: ['https://*/*'] });
-  } catch { hasPerm = false; }
-  if (!hasPerm) {
-    // 权限被撤销时注销历史注册，避免重新授权后残留脚本继续运行
-    try { if (scripting.unregisterContentScripts) await scripting.unregisterContentScripts({ ids: [SNIFF_BRIDGE_ID] }); } catch { /* ignore */ }
-    sniffScriptsState = 'no-permission';
-    return false;
-  }
-  const reg = await sniffRegisteredIds(scripting);
-  if (reg && reg.has(SNIFF_BRIDGE_ID)) {
-    sniffScriptsState = 'on';
-    return true;
-  }
-  try {
-    try { await scripting.unregisterContentScripts({ ids: [SNIFF_BRIDGE_ID] }); } catch { /* ignore */ }
-    const def = {
-      id: SNIFF_BRIDGE_ID,
-      matches: ['https://*/*'],
-      js: ['content/sniff-bridge.js'],
-      runAt: 'document_idle',
-      allFrames: false,
-      persistAcrossSessions: false,
-    };
-    try {
-      await scripting.registerContentScripts([def]);
-    } catch (e) {
-      // 个别浏览器版本不认 persistAcrossSessions：退化不带该字段重试一次
-      const def2 = Object.assign({}, def);
-      delete def2.persistAcrossSessions;
-      await scripting.registerContentScripts([def2]);
-    }
-    sniffScriptsState = 'on';
-    dbg('sniff', '嗅探内容脚本已注册');
-    return true;
-  } catch (e) {
-    sniffScriptsState = 'error';
-    dbg('sniff', '嗅探内容脚本注册失败', String(e && e.message ? e.message : e));
-    return false;
-  }
 }
 
 async function syncTakeover(settings) {
   const s = settings || await getSettings();
   setCachedSettings(s);
   await setupContextMenu(s).catch(() => {});
-  await hydrateSniff().catch(() => {});
-  await syncSniffScripts(s).catch(() => {});
-  ensureTakeoverWatchers();
 }
 
 if (ext.tabs && ext.tabs.onRemoved) {
-  ext.tabs.onRemoved.addListener(tabId => {
-    if (sniffStore.clearTab(tabId)) scheduleSniffPersist();
-  });
+  ext.tabs.onRemoved.addListener(tabId => { setPrivateRepoRule(tabId, false).catch(() => {}); });
 }
 if (ext.permissions && ext.permissions.onAdded) {
-  ext.permissions.onAdded.addListener(() => {
-    ensureTakeoverWatchers();
-    syncTakeover().catch(() => {});
-  });
+  ext.permissions.onAdded.addListener(() => { syncTakeover().catch(() => {}); });
 }
 if (ext.permissions && ext.permissions.onRemoved) {
-  ext.permissions.onRemoved.addListener(() => {
-    sniffScriptsState = 'unknown';
-    syncTakeover().catch(() => {});
-  });
+  ext.permissions.onRemoved.addListener(() => { syncTakeover().catch(() => {}); });
 }
+
 /* --------------------------------- 生命周期 ------------------------------- */
 
 /**
@@ -2750,7 +2370,6 @@ function scheduleBootstrap(full) {
   bootTimer = setTimeout(runScheduledBootstrap, 0);
 }
 ext.runtime.onInstalled.addListener(() => {
-  try { const area = sniffSessionArea(); if (area) area.remove(CTX_MENU_SESSION_KEY).catch(() => {}); } catch { /* ignore */ }
   try { contextMenuWanted = null; } catch { /* ignore */ }
   scheduleBootstrap(true);
 });

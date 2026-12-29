@@ -296,39 +296,27 @@
     Gopeed API 令牌只留在本机配置文件、不进入浏览器。<b>请自行审查其源码与安全性</b>。
   </div>
 
-  <h2>下载接管与资源嗅探</h2>
+  <h2>GitHub 页面与保护</h2>
   <div class="card" id="takeoverCard">
     <div class="row">
-      <div class="k"><b>通用下载接管</b><small>把浏览器下载交给本机 Gopeed。默认仅保留 GitHub 链接的镜像与校验；选「所有 https 网站」时会申请访问所有 https 站点、webRequest 与通知权限</small></div>
-      <select id="takeoverMode">
-        <option value="github-only">仅 GitHub 链接（默认）</option>
-        <option value="all-https">所有 https 网站下载</option>
-        <option value="off">关闭下载接管</option>
-      </select>
+      <div class="k"><b>私有仓库保护</b><small>识别到私有仓库时，该标签页的 release / archive / raw 不改写、不走镜像、不接管，避免仓库名与资产名泄露给第三方镜像</small></div>
+      <input type="checkbox" id="privateRepoProtection">
     </div>
     <div class="row">
-      <div class="k"><b>最小接管大小（KB）</b><small>小于该大小的下载交给浏览器原生下载（大小未知时仍接管）</small></div>
-      <input type="number" id="takeoverMinKb" min="0" step="64" style="width:120px">
+      <div class="k"><b>页面「镜像下载」链接</b><small>在 release / archive 链接旁新增一个直达镜像的链接（不改原链接），方便 IDM / 迅雷 / 浏览器原生下载；该链接不经过校验</small></div>
+      <input type="checkbox" id="pageMirrorLink">
     </div>
     <div class="row">
-      <div class="k"><b>排除域名</b><small>每行一个，支持精确 host 或 <code>*.example.com</code></small></div>
-      <textarea id="takeoverExcludeHosts" rows="2" style="width:300px;padding:5px 8px;border:1px solid var(--bd);border-radius:6px;font-size:12.5px;background:transparent;color:inherit" placeholder="例如：*.bank.com"></textarea>
+      <div class="k"><b>镜像 clone 地址</b><small>在仓库 Code 弹窗显示镜像 clone 地址与复制按钮；只在有镜像声明 clone 能力时显示</small></div>
+      <input type="checkbox" id="pageCloneLink">
     </div>
     <div class="row">
-      <div class="k"><b>排除扩展名</b><small>逗号分隔；这些文件继续用浏览器原生下载（默认含 html、pdf 等直接展示类型）</small></div>
-      <input type="text" id="takeoverExcludeExts" placeholder="html, pdf, json" style="max-width:300px">
-    </div>
-    <div class="row">
-      <div class="k"><b>右键菜单</b><small>在链接 / 视频 / 音频 / 图片上显示「用 Mirror Fastlane 下载（Gopeed）」</small></div>
+      <div class="k"><b>右键菜单</b><small>在 GitHub 链接上显示「复制镜像链接」与「用镜像快车道下载（Gopeed）」</small></div>
       <input type="checkbox" id="ctxMenuEnabled">
     </div>
     <div class="row">
-      <div class="k"><b>资源嗅探</b><small>发现当前页面的视频 / 音频 / HLS / DASH / 压缩包候选，在弹窗中点选后下载；开启时需申请读取所有 https 站点与动态注册嗅探脚本权限（不向页面注入脚本）</small></div>
-      <input type="checkbox" id="sniffEnabled">
-    </div>
-    <div class="row">
-      <div class="k"><small>Cookie / Referer / Authorization 等请求头只保存在扩展内存中（60 秒过期、单次使用），只发往本机服务；嗅探候选只存在本机会话存储，不上传。</small></div>
-      <button id="saveTakeover" class="primary">保存下载接管设置</button>
+      <div class="k"><small>本扩展只处理 GitHub 下载；其他站点下载请使用 Gopeed 官方浏览器插件，网页嗅探请使用猫抓 / FetchV 等专门插件。</small></div>
+      <button id="saveTakeover" class="primary">保存 GitHub 页面设置</button>
     </div>
   </div>
 

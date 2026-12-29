@@ -18,6 +18,58 @@ fn has(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
+fn arg_all(name: &str) -> Vec<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name && i + 1 < args.len() {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 显式转交：`mirror-fastlane.exe --enqueue <url> [--name x] [--header "K: V"]... [--source tag]`
+/// 读取本机 client_secret 后 POST /dispatch（kind=generic）；供脚本或嗅探插件“外部程序调用”使用。
+fn cli_enqueue(port: u16, secret: &str, url: &str, name: &str, headers: Vec<(String, String)>, source: &str) -> i32 {
+    use std::io::{Read, Write};
+    let mut hm = serde_json::Map::new();
+    for (k, v) in headers {
+        let k = k.trim();
+        if k.is_empty() { continue; }
+        hm.insert(k.to_string(), serde_json::Value::String(v.trim().to_string()));
+    }
+    let payload = serde_json::json!({
+        "kind": "generic",
+        "finalUrl": url,
+        "name": name,
+        "source": if source.trim().is_empty() { "cli" } else { source.trim() },
+        "headers": hm,
+        "ts": mirror_fastlane::now_ms(),
+    });
+    let body = payload.to_string();
+    let req = format!(
+        "POST /dispatch HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        port, secret, body.len(), body
+    );
+    let mut stream = match std::net::TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    if stream.write_all(req.as_bytes()).is_err() { return 1; }
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let ok = resp.starts_with("HTTP/1.1 200") && resp.contains("\"taskId\"");
+    if !ok { eprintln!("enqueue failed: {}", resp.lines().next().unwrap_or("")); }
+    if ok { 0 } else { 1 }
+}
+
 fn main() {
     let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mirror-fastlane.exe"));
     let task_name = arg("--task-name")
@@ -117,6 +169,22 @@ fn main() {
     }
     let intent_file = arg("--intents").map(PathBuf::from).unwrap_or_else(|| data_dir.join("intents.json"));
     let port = arg("--port").and_then(|p| p.parse::<u16>().ok()).unwrap_or(config.port);
+
+    // 显式转交（generic）：不启动服务、不打开配置窗口，直接 POST 到正在运行的本机服务
+    if let Some(target) = arg("--enqueue") {
+        let mut headers = Vec::new();
+        for raw in arg_all("--header") {
+            if let Some((k, v)) = raw.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        let name = arg("--name").unwrap_or_else(|| {
+            target.split('/').next_back().unwrap_or("download").to_string()
+        });
+        let source = arg("--source").unwrap_or_else(|| "cli".to_string());
+        let code = cli_enqueue(port, config.client_secret.trim(), &target, &name, headers, &source);
+        std::process::exit(code);
+    }
 
     let dirs = vec![download_dir.clone()];
     let removed = task::clear_stale_tasks(&dirs, 7);

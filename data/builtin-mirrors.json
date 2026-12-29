@@ -5,98 +5,194 @@
     {
       "name": "DPIK",
       "base": "https://gh.dpik.top",
-      "seedKbps": 208
+      "seedKbps": 208,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "Glowp",
       "base": "https://hub.glowp.xyz",
-      "seedKbps": 163
+      "seedKbps": 163,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "GHFast",
       "base": "https://ghfast.top",
       "seedKbps": 199,
-      "note": "5 路并发上限，IDM 建议 4 连接"
+      "note": "5 路并发上限，IDM 建议 4 连接",
+      "capabilities": [
+        "release",
+        "archive",
+        "raw",
+        "clone"
+      ]
     },
     {
       "name": "GH-Proxy CDN",
       "base": "https://cdn.gh-proxy.org",
-      "seedKbps": 180
+      "seedKbps": 180,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw",
+        "clone"
+      ]
     },
     {
       "name": "GH-Proxy",
       "base": "https://gh-proxy.org",
-      "seedKbps": 178
+      "seedKbps": 178,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw",
+        "clone"
+      ]
     },
     {
       "name": "SixYin",
       "base": "https://gh.sixyin.com",
-      "seedKbps": 159
+      "seedKbps": 159,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "Monlor",
       "base": "https://gh.monlor.com",
-      "seedKbps": 145
+      "seedKbps": 145,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "Noki",
       "base": "https://gh.noki.icu",
-      "seedKbps": 122
+      "seedKbps": 122,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "Xi-Xu",
       "base": "https://xget.xi-xu.me",
-      "seedKbps": 90
+      "seedKbps": 90,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw",
+        "clone"
+      ]
     },
     {
       "name": "GH-Proxy.com",
       "base": "https://gh-proxy.com",
-      "seedKbps": 89
+      "seedKbps": 89,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw",
+        "clone"
+      ]
     },
     {
       "name": "llkk.cc",
       "base": "https://gh.llkk.cc",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "yylx.win",
       "base": "https://git.yylx.win",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "tvv.tw",
       "base": "https://tvv.tw",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "ghproxy.net",
       "base": "https://ghproxy.net",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw",
+        "clone"
+      ]
     },
     {
       "name": "fastgit.cc",
       "base": "https://fastgit.cc",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "blfrp.cn",
       "base": "https://g.blfrp.cn",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "monkeyray.net",
       "base": "https://ghproxy.monkeyray.net",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     },
     {
       "name": "geekertao.top",
       "base": "https://ghfile.geekertao.top",
-      "auto": true
+      "auto": true,
+      "capabilities": [
+        "release",
+        "archive",
+        "raw"
+      ]
     }
   ],
   "sig": {
     "alg": "ECDSA-P256-SHA256",
     "kid": "mfl-list-p256-2026-12",
-    "value": "DmaGe+f6FneqYiBxdqWAWrgCVb6ZDkX8r14pIlQmeVg0n74Cmqc6PnxI4mnNgo6l5ZOQfaBXUUJzfimpWn4qww=="
+    "value": "WIofOqIfx45aTWjhjydwQiJmwSt7a5lFCmu3F11PlmUM7L602uolRgOSEKjA51XaOKPRmnxttRHu07tghEerEQ=="
   }
 }

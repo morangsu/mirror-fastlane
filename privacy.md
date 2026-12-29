@@ -19,9 +19,8 @@
 | 你开启 raw 后的失败率统计 | 只存本机（不上传） | 最近 30 分钟 raw 请求的成功 / 失败计数与「无法观测」次数；达到阈值只触发一次本地重测 |
 | 你开启「哈希校验」并点击取哈希 | `api.github.com` | 仓库名与你填写的 Token（若填了） |
 | 你开启「下载时写校验任务」并点击下载 | `api.github.com` | 同上。每个文件最多一次，用于取期望哈希 |
-| 你开启「通用下载接管」后触发浏览器下载（非 GitHub 域名） | 本机服务 `http://127.0.0.1:19317/dispatch`（`kind:"generic"`） | 下载 URL、文件名、大小、来源，以及该请求的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language（仅内存保存 60 秒、单次使用，只发本机服务，由本机服务转交本机 Gopeed） |
-| 你使用右键菜单 / 弹窗「本页资源」点选下载 | 本机服务 `http://127.0.0.1:19317/dispatch` | 你点选资源的 URL 与同一请求的上述请求头 |
-| 你开启「资源嗅探」后浏览 https 页面 | 仅本机浏览器（不上传） | 页面内媒体/压缩包 URL、页面标题与 URL；候选只存在本机 `storage.session`，30 分钟过期、单页最多 50 条 |
+| 你使用右键菜单 / `--enqueue` 显式转交下载 | 本机服务 `http://127.0.0.1:19317/dispatch`（`kind:"generic"`） | 你提供的 URL、文件名、来源，以及显式传入的白名单请求头（Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language），只发本机服务并转交本机 Gopeed |
+| 你打开私有仓库页面 | 仅本机浏览器（不上传） | 页面内的公开/私有标识；仅用于给当前标签页添加 DNR 放行规则，不存储、不上传 |
 
 以上请求都会带上你的 IP 地址——这是任何 HTTP 请求的固有属性。扩展本身不附带任何标识符、Cookie 或追踪参数。
 
@@ -34,10 +33,7 @@
 - 每个镜像的测速结果与失败计数
 - 你填写的 GitHub Token（若填写）
 - 最近 24 小时内你点击过的 GitHub 下载链接（仅用于把下载结果对回原始文件，自动校验关闭时不记录）
-- 最近 20 条哈希校验结果（文件名、哈希值、结论）
-
-- 开启资源嗅探后的本页候选资源列表（仅 `storage.session`，关闭浏览器即清空）
-- 请求头缓存仅存在后台内存中（60 秒过期、单次消费），不写入 `storage`
+- 最近 20 条哈希校验结果（文件名、哈希值、结论、使用镜像、原因）
 
 **不会同步到云端**（未使用 `storage.sync`）。卸载扩展即全部删除。
 
@@ -50,8 +46,9 @@ Token 只发往 `api.github.com`，不会附加到任何镜像请求上。
 - 点击 GitHub 下载时，扩展把镜像 URL、文件名、期望哈希与资产锚点 POST 给本机服务，由它调用本机 Gopeed API 创建下载任务
 - 后台每分钟 GET `/result` 拉取新校验结论，用于弹窗显示与浏览器通知；首次连接只建立基线，不把历史逐条弹成通知
 - 通信仅限本机回环地址，不联网上传；Gopeed API 令牌以 DPAPI 密文只存在本机配置文件中，**不进入浏览器**
-- 扩展与服务之间用安装脚本生成的随机 `client_secret` 鉴权（`X-MFL-Client` 请求头），服务拒绝非扩展来源的网页请求。`/dispatch` 的 GitHub 模式只接受 GitHub 官方域与内置镜像域；通用模式（`kind:"generic"`，需你手动开启）只接受 https 公网地址，并拒绝 URL 凭据、私网/回环主机与非法请求头
-- 开启通用下载接管或资源嗅探时，扩展才申请 `https://*/*`、`webRequest`、`scripting`（Firefox 另含 `webRequestBlocking`）可选权限；权限被拒时功能保持关闭，不影响 GitHub 原有功能
+- 扩展与服务之间用安装脚本生成的随机 `client_secret` 鉴权（`X-MFL-Client` 请求头），服务拒绝非扩展来源的网页请求。`/dispatch` 的 GitHub 模式只接受 GitHub 官方域与内置镜像域；通用模式（`kind:"generic"`，仅显式转交使用）只接受 https 公网地址，并拒绝 URL 凭据、私网/回环主机与非法请求头
+- 扩展只按需申请镜像域名授权与可选的 `webRequest`（仅 raw 失败率统计）、`notifications`；不再申请 `scripting` 或全站读取权限。可选主机声明 `https://*/*` 只为能逐个授权任意镜像域名，不会默认访问所有站点
+- 任务中心通过 `GET /tasks` 读取本机 Gopeed 任务列表（名称、进度、速度、状态），通过 `POST /tasks/action` 暂停/继续/取消；均需 `X-MFL-Client`，只在本机回环通信
 - 本机服务配置（Gopeed 路径、令牌、下载目录等）只能在 exe 设置窗口或 `config.json` 修改；扩展设置页只读展示服务状态，不再提交配置
 - 本机服务不可用时，扩展自动恢复浏览器原生下载
 
@@ -64,10 +61,9 @@ Token 只发往 `api.github.com`，不会附加到任何镜像请求上。
 
 ## 扩展不会做什么
 
-- 不读取你的浏览历史、书签、表单内容；Cookie 仅在开启「通用下载接管」或「资源嗅探」时作为即将下载/媒体请求的请求头读取（仅内存 60 秒、只发本机服务，见上）
-- 不修改页面内容（除了在你明确开启「页面标记」时，给下载链接旁加一个角标）；资源嗅探只在隔离世界运行一个只读桥接脚本扫描 DOM/performance，不向页面 MAIN world 注入或改写页面 JS
-- 默认只在 `github.com` 运行内容脚本；仅当你开启「资源嗅探」并授权后，才在 https 页面动态注册只读嗅探桥接（隔离世界，仅扫描 DOM 与 performance 条目，不改写页面 JS、不注入 MAIN world，不读取或修改响应内容），关闭嗅探或权限被撤销即注销
-- 不把 Cookie 上传到任何远程服务器；仅在你开启下载接管/嗅探时读取即将下载或媒体请求的 Cookie / Referer / Authorization 等请求头，只保存在内存 60 秒并只发往本机服务
+- 不读取你的浏览历史、书签、表单内容；不自动读取或上传 Cookie（显式转交时可携带你主动提供的白名单请求头）
+- 只在 `github.com` 运行内容脚本：加角标、新增「镜像下载」链接、Code 弹窗显示镜像 clone 地址、识别私有仓库；不向页面 MAIN world 注入或改写页面 JS
+- 不做全站下载接管、不做网页资源嗅探；其他站点下载请使用 Gopeed 官方插件，嗅探请使用猫抓 / FetchV 等专门插件
 - 不执行任何远程下发代码（远程清单只作为 JSON 数据解析，字段按 https 白名单校验，且必须通过内置公钥的 ECDSA P-256 签名校验；未签名 / 验签失败 / 空清单一律拒绝）
 - 不使用 `eval`、`new Function`、动态 `<script>`
 
@@ -77,7 +73,7 @@ Token 只发往 `api.github.com`，不会附加到任何镜像请求上。
 
 回源凭据由用户选择：与脚本同目录的 `auth.txt`（可 DPAPI 加密，由 `set-hook-token.ps1` 生成）、`GITHUB_TOKEN` 环境变量，或匿名访问。凭据只出现在 `Authorization` 请求头里，不写日志、`outbox.txt` 或通知。匿名访问按出口 IP 限 60 次/小时，可能降级为 `pass-unverified`。
 
-`tools/mirror-fastlane/` 编译出的 `mirror-fastlane.exe` 同样不属于扩展本体，是可选的本地常驻监听：只绑定 `127.0.0.1:19317` 接收 Gopeed 的 Webhook POST 与扩展的 `/dispatch` 请求；GitHub 下载走镜像 + 哈希校验，开启通用下载接管/嗅探后另接受仅限 https 公网地址的通用下载（拒绝 URL 凭据、私网/回环主机与非白名单请求头，请求体 ≤64KB）；成功时计算 SHA-256 并向 `api.github.com` 发一次只读 GET 复核官方 digest，失败时向本机 `outbox.txt` 写一行失败记录，镜像失败次数记在 `webhook-state.json`。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件，也不带任何遥测。
+`tools/mirror-fastlane/` 编译出的 `mirror-fastlane.exe` 同样不属于扩展本体，是可选的本地常驻监听：只绑定 `127.0.0.1:19317` 接收 Gopeed 的 Webhook POST、扩展的 `/dispatch`、`/tasks` 请求；GitHub 下载走镜像 + 哈希校验（失败时按候选镜像自动换源重试），另接受仅限 https 公网地址的显式通用转交（拒绝 URL 凭据、私网/回环主机与非白名单请求头，请求体 ≤64KB）；成功时计算 SHA-256 并向 `api.github.com` 发一次只读 GET 复核官方 digest，失败时向本机 `outbox.txt` 写一行失败记录，镜像失败次数记在 `webhook-state.json`。它不上传文件内容、不执行下载内容、不扫描任务目录之外的文件，也不带任何遥测。
 
 使用者应自行审查这些程序与脚本；作者仅保证其在开发者本人设备上可用。
 

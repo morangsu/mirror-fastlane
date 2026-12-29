@@ -181,6 +181,12 @@ pub struct DispatchRequest {
     /// generic 下载透传的请求头（只允许白名单键，服务端再次校验）
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// GitHub 官方原始链接（finalUrl 是镜像 URL 时用于失败换源重建）
+    #[serde(default, alias = "originUrl")]
+    pub origin_url: String,
+    /// 候选镜像 base（按健康分排序）
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 impl DispatchRequest {
@@ -644,6 +650,7 @@ fn handle_dispatch_generic(ctx: &Context, req: &DispatchRequest, cors: &str) -> 
             repo: String::new(), tag: String::new(), asset_id: 0, size: req.size,
             ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
             kind: "generic".into(),
+            origin_url: String::new(), mirrors: Vec::new(), attempt: 0,
         });
         store.save(&ctx.intent_file);
     }
@@ -684,6 +691,16 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
         ctx.download_dir.to_string_lossy().to_string()
     } else { cfg.download_dir.clone() };
     let opts = format!("{{\"path\":{}}}", serde_json::to_string(&dl_dir).unwrap_or_default());
+    // 把期望 SHA-256 透传给 Gopeed 2.0 原生校验（额外一层保险；本服务 Webhook 仍会独立复核）
+    let expected_lower = req.expected.trim().to_ascii_lowercase();
+    let task_opts = if expected_lower.len() == 64 && expected_lower.chars().all(|c| c.is_ascii_hexdigit()) {
+        serde_json::json!({
+            "path": dl_dir,
+            "extra": { "checksum": { "algorithm": "sha256", "expected": expected_lower } },
+        }).to_string()
+    } else {
+        opts.clone()
+    };
 
     // Gopeed 未运行时按需以 --hidden 拉起；失败则回 502，由扩展恢复浏览器原生下载
     if let Err(reason) = ensure_gopeed_ready(ctx) {
@@ -711,7 +728,7 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
     } else { req.name.clone() };
 
     let task_body = format!("{{\"rid\":{},\"opts\":{}}}",
-        serde_json::to_string(&rid).unwrap_or_default(), opts);
+        serde_json::to_string(&rid).unwrap_or_default(), task_opts);
     let Some((st, cv)) = gopeed_api(ctx, "POST", "/api/v1/tasks", task_body.as_bytes()) else {
         ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
         return json_err("502 Bad Gateway", "gopeed create task failed", cors);
@@ -728,12 +745,22 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
     {
         // 只有登记意图时短暂加锁，Gopeed 的 resolve / tasks 网络调用全程在锁外
         let mut store = ctx.lock_intents();
+        let origin = if req.origin_url.trim().is_empty() { url.to_string() } else { req.origin_url.trim().to_string() };
+        let mirrors: Vec<String> = req.mirrors.iter()
+            .map(|b| b.trim().trim_end_matches('/').to_string())
+            .filter(|b| {
+                let h = host_of(b);
+                !h.is_empty() && ctx.mirror_hosts.iter().any(|m| m == &h)
+            })
+            .take(6)
+            .collect();
         store.put(Intent {
             task_id: task_id.clone(), name, url: url.to_string(),
-            expected: req.expected.to_ascii_lowercase(), source: req.source,
+            expected: expected_lower.clone(), source: req.source,
             repo: req.repo, tag: req.tag, asset_id: req.asset_id, size: req.size,
             ts: if req.ts > 0 { req.ts } else { crate::now_ms() },
             kind: "github".into(),
+            origin_url: origin, mirrors, attempt: 0,
         });
         store.save(&ctx.intent_file);
     }
@@ -939,7 +966,7 @@ fn handle_status(ctx: &Context, cors: &str) -> Vec<u8> {
         "gopeedApiOk": ctx.gopeed_api_ok.load(Ordering::Relaxed),
         "latestVersion": latest,
         "updateAvailable": update_available,
-        "capabilities": ["dispatch-generic", "headers", "browsers", "update"],
+        "capabilities": ["dispatch-generic", "headers", "browsers", "update", "tasks"],
     }), cors)
 }
 
@@ -981,6 +1008,77 @@ fn handle_results(ctx: &Context, query: &str, cors: &str) -> Vec<u8> {
         store.results_since(since).into_iter().cloned().collect()
     };
     json_ok(&list, cors)
+}
+
+/// `GET /tasks`：代理 Gopeed 任务列表（裁剪字段）+ 最近校验结果，供弹窗任务中心使用。
+fn handle_tasks(ctx: &Context, cors: &str) -> Vec<u8> {
+    let mut gopeed_ok = false;
+    let mut tasks: Vec<serde_json::Value> = Vec::new();
+    if let Some((st, v)) = gopeed_api(ctx, "GET", "/api/v1/tasks", &[]) {
+        if (200..300).contains(&st) && v.get("code").and_then(|c| c.as_i64()) == Some(0) {
+            gopeed_ok = true;
+            if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+                for t in arr.iter().take(50) {
+                    let prog = t.get("progress").cloned().unwrap_or(serde_json::json!({}));
+                    let total = t.get("meta").and_then(|m| m.get("res")).and_then(|r| r.get("size"))
+                        .and_then(|s| s.as_i64())
+                        .or_else(|| t.get("size").and_then(|s| s.as_i64()))
+                        .unwrap_or(0);
+                    tasks.push(serde_json::json!({
+                        "id": t.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                        "name": t.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                        "status": t.get("status").and_then(|x| x.as_str()).unwrap_or(""),
+                        "progress": {
+                            "downloaded": prog.get("downloaded").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64,
+                            "total": total,
+                            "speed": prog.get("speed").and_then(|x| x.as_f64()).unwrap_or(0.0) as i64,
+                        },
+                    }));
+                }
+            }
+        } else {
+            ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+        }
+    }
+    let results: Vec<ResultEntry> = {
+        let store = ctx.lock_intents();
+        store.results.iter().take(20).cloned().collect()
+    };
+    json_ok(&serde_json::json!({
+        "ok": true,
+        "gopeedOk": gopeed_ok,
+        "tasks": tasks,
+        "results": results,
+    }), cors)
+}
+
+/// `POST /tasks/action`：暂停 / 继续 / 取消（删除）Gopeed 任务。
+fn handle_task_action(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
+    #[derive(Deserialize)]
+    struct Act { #[serde(default)] id: String, #[serde(default)] action: String }
+    let Ok(a) = serde_json::from_str::<Act>(raw) else {
+        return json_err("400 Bad Request", "invalid payload", cors);
+    };
+    let id = a.id.trim();
+    if id.is_empty() || id.len() > 128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)) {
+        return json_err("400 Bad Request", "invalid task id", cors);
+    }
+    let action = a.action.trim().to_ascii_lowercase();
+    let (method, path) = match action.as_str() {
+        "pause" => ("PUT", format!("/api/v1/tasks/{}/pause", id)),
+        "continue" => ("PUT", format!("/api/v1/tasks/{}/continue", id)),
+        "cancel" => ("DELETE", format!("/api/v1/tasks/{}?force=false", id)),
+        _ => return json_err("400 Bad Request", "unknown action", cors),
+    };
+    match gopeed_api(ctx, method, &path, &[]) {
+        Some((st, v)) if (200..300).contains(&st) && v.get("code").and_then(|c| c.as_i64()) == Some(0) => {
+            json_ok(&serde_json::json!({"ok": true}), cors)
+        }
+        _ => {
+            ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
+            json_err("502 Bad Gateway", "gopeed action failed", cors)
+        }
+    }
 }
 
 fn is_ready_file(p: &std::path::Path) -> bool {
@@ -1036,7 +1134,74 @@ fn resolve_download_file(
     find_renamed_file(&exact, intent.ts)
 }
 
-fn push_unverified_result(ctx: &Context, task_id: &str, name: &str) {
+const MAX_MIRROR_RETRIES: i32 = 2;
+
+fn mirror_base_of(url: &str) -> String {
+    if let Some(idx) = url.find("/http://").or_else(|| url.find("/https://")) {
+        return url[..idx].trim_end_matches('/').to_string();
+    }
+    String::new()
+}
+
+/// 镜像任务失败后自动换下一个候选镜像重建 Gopeed 任务（最多 MAX_MIRROR_RETRIES 次）。
+/// 新任务登记新 intent（task.id 变了），后续 Webhook 照常校验；旧 intent 被移除。
+fn retry_with_next_mirror(ctx: &Context, intent: &Intent, current_host: &str) -> bool {
+    if intent.kind != "github" || intent.attempt >= MAX_MIRROR_RETRIES { return false; }
+    let origin = if intent.origin_url.trim().is_empty() { intent.url.clone() } else { intent.origin_url.trim().to_string() };
+    let current_base = mirror_base_of(&intent.url);
+    let current_base_host = host_of(&current_base);
+    let mut next_url = None;
+    for b in &intent.mirrors {
+        let base = b.trim().trim_end_matches('/');
+        if base.is_empty() { continue; }
+        let h = host_of(base);
+        if h.is_empty() || h == current_host || h == current_base_host { continue; }
+        let candidate = format!("{}/{}", base, origin);
+        if !allowed_final_url(&candidate, &ctx.mirror_hosts) { continue; }
+        next_url = Some(candidate);
+        break;
+    }
+    let Some(next_url) = next_url else { return false; };
+    if ensure_gopeed_ready(ctx).is_err() { return false; }
+    let cfg = ctx.cfg();
+    let dl_dir = if cfg.download_dir.trim().is_empty() {
+        ctx.download_dir.to_string_lossy().to_string()
+    } else { cfg.download_dir.clone() };
+    let opts = format!("{{\"path\":{}}}", serde_json::to_string(&dl_dir).unwrap_or_default());
+    let resolve_body = format!("{{\"req\":{{\"url\":{}}},\"opts\":{}}}",
+        serde_json::to_string(&next_url).unwrap_or_default(), opts);
+    let Some((st, rv)) = gopeed_api(ctx, "POST", "/api/v1/resolve", resolve_body.as_bytes()) else { return false; };
+    if !(200..300).contains(&st) || rv.get("code").and_then(|c| c.as_i64()) != Some(0) { return false; }
+    let Some(rid) = rv.get("data").and_then(|d| d.get("id")).and_then(|i| i.as_str()).map(|s| s.to_string()) else { return false; };
+    let expected_lower = intent.expected.trim().to_ascii_lowercase();
+    let task_opts = if expected_lower.len() == 64 && expected_lower.chars().all(|c| c.is_ascii_hexdigit()) {
+        serde_json::json!({
+            "path": dl_dir,
+            "extra": { "checksum": { "algorithm": "sha256", "expected": expected_lower } },
+        }).to_string()
+    } else { opts.clone() };
+    let task_body = format!("{{\"rid\":{},\"opts\":{}}}",
+        serde_json::to_string(&rid).unwrap_or_default(), task_opts);
+    let Some((st2, cv)) = gopeed_api(ctx, "POST", "/api/v1/tasks", task_body.as_bytes()) else { return false; };
+    if !(200..300).contains(&st2) || cv.get("code").and_then(|c| c.as_i64()) != Some(0) { return false; }
+    let Some(new_id) = cv.get("data").and_then(|d| d.as_str()).map(|s| s.to_string()) else { return false; };
+    let mut next = intent.clone();
+    next.task_id = new_id.clone();
+    next.url = next_url;
+    next.attempt = intent.attempt + 1;
+    next.ts = crate::now_ms();
+    {
+        let mut store = ctx.lock_intents();
+        store.take(&intent.task_id);
+        store.put(next);
+        store.save(&ctx.intent_file);
+    }
+    log(&ctx.log_file, &format!(
+        "RETRY mirror switch task={} -> {} attempt={}", intent.task_id, new_id, intent.attempt + 1));
+    true
+}
+
+fn push_unverified_result(ctx: &Context, task_id: &str, name: &str, intent: &Intent, reason: &str) {
     // 同一任务反复失败只保留一条“未能校验”，不刷屏
     let mut store = ctx.lock_intents();
     let dup = !task_id.is_empty()
@@ -1049,6 +1214,11 @@ fn push_unverified_result(ctx: &Context, task_id: &str, name: &str) {
             state: "fail".into(),
             trust: "error".into(),
             ts: crate::now_ms(),
+            host: host_of(&intent.url),
+            expected: intent.expected.clone(),
+            size: intent.size,
+            reason: reason.to_string(),
+            retry: intent.attempt,
         });
     }
     store.save(&ctx.intent_file);
@@ -1110,12 +1280,19 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
             st.push_recent(RecentEvent { ts, event: ev.event.clone(), name: name.clone(), host: host.clone(), url });
             st.save(&ctx.state_file);
         }
+        // 镜像任务失败：先尝试自动换下一个候选镜像重建任务；能换源就不把这次失败写成最终结论
+        if retry_with_next_mirror(ctx, &intent, &host) {
+            log(&ctx.log_file, &format!("DOWNLOAD_ERROR retried on next mirror task={} host={}", task_id, host));
+            return "retried".into();
+        }
         // 推一条“下载失败”结果给扩展，但保留意图：重试成功后同一 task.id 仍可校验
         {
             let mut store = ctx.lock_intents();
             store.push_result(ResultEntry {
                 task_id: task_id.clone(), name: name.clone(), actual: String::new(),
                 state: "fail".into(), trust: String::new(), ts,
+                host: host.clone(), expected: intent.expected.clone(), size: intent.size,
+                reason: "下载失败".into(), retry: intent.attempt,
             });
             store.save(&ctx.intent_file);
         }
@@ -1148,6 +1325,8 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
         store.push_result(ResultEntry {
             task_id: task_id.clone(), name: name.clone(), actual: String::new(),
             state: "ok".into(), trust: "skipped".into(), ts: crate::now_ms(),
+            host: host.clone(), expected: String::new(), size: intent.size,
+            reason: "通用下载不做校验".into(), retry: intent.attempt,
         });
         store.save(&ctx.intent_file);
         log(&ctx.log_file, &format!("DONE generic (skip file lookup/hash) task={} name={}", task_id, name));
@@ -1155,7 +1334,7 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
     }
 
     let Some(file_path) = resolve_download_file(&task, &intent, wait_tries) else {
-        push_unverified_result(ctx, &task_id, &name);
+        push_unverified_result(ctx, &task_id, &name, &intent, "未找到落盘文件");
         ctx.emit("未能完成校验", "下载已完成，但未找到落盘文件；可在 Gopeed 重试或手动比对");
         log(&ctx.log_file, &format!("DONE skipped (file not ready) task={} name={}", task_id, name));
         return "done-no-file".into();
@@ -1173,12 +1352,20 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
             let state = if matches!(o.trust.verdict.as_str(), "fail" | "conflict") {
                 o.trust.verdict.clone()
             } else { "ok".into() };
+            let actual_size = std::fs::metadata(&file_path).map(|m| m.len() as i64).unwrap_or(0);
+            let reason = if intent.size > 0 && actual_size != intent.size {
+                format!("大小异常：本地 {} / 官方 {}", actual_size, intent.size)
+            } else {
+                o.trust.label.clone()
+            };
             {
                 let mut store = ctx.lock_intents();
                 store.take(&task_id);
                 store.push_result(ResultEntry {
                     task_id: task_id.clone(), name: name.clone(),
                     actual: o.actual, state, trust: o.trust.verdict.clone(), ts: crate::now_ms(),
+                    host: host.clone(), expected: intent.expected.clone(), size: intent.size,
+                    reason, retry: intent.attempt,
                 });
                 store.save(&ctx.intent_file);
             }
@@ -1187,7 +1374,7 @@ fn handle_event_inner(ctx: &Context, raw: &str, wait_tries: u32) -> String {
         }
         None => {
             // 校验没跑成也必须回流一条结果，否则扩展一直停在“等待本次校验…”
-            push_unverified_result(ctx, &task_id, &name);
+            push_unverified_result(ctx, &task_id, &name, &intent, "文件读取失败");
             ctx.emit("未能完成校验", "下载已完成，但文件读取失败；请稍后重试或手动比对");
             log(&ctx.log_file, &format!("DONE hook failed (hash unreadable) {}", file_path.display()));
             "done-verify-failed".into()
@@ -1251,6 +1438,7 @@ fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Context>) {
     let ext_endpoint = path.starts_with("/status")
         || path.starts_with("/result")
         || path.starts_with("/dispatch")
+        || path.starts_with("/tasks")
         || path.starts_with("/update")
         || path.starts_with("/browsers")
         || path.starts_with("/config");
@@ -1275,6 +1463,10 @@ fn handle_conn(mut stream: std::net::TcpStream, ctx: Arc<Context>) {
         handle_update(&ctx, &path, &cors)
     } else if method == "GET" && path.starts_with("/result") {
         handle_results(&ctx, &path, &cors)
+    } else if method == "GET" && path.starts_with("/tasks") {
+        handle_tasks(&ctx, &cors)
+    } else if method == "POST" && path.starts_with("/tasks/action") {
+        handle_task_action(&ctx, &body, &cors)
     } else if method == "GET" && path.starts_with("/config") {
         handle_config_get(&ctx, &cors)
     } else if method == "GET" && path.starts_with("/browsers") {
@@ -1681,6 +1873,7 @@ mod tests {
             size: 0,
             ts: crate::now_ms(),
             kind: "generic".into(),
+            origin_url: String::new(), mirrors: Vec::new(), attempt: 0,
         });
         let missing_dir = std::env::temp_dir().join("mfl_generic_missing_dir_test");
         let _ = std::fs::remove_dir_all(&missing_dir);
@@ -1693,7 +1886,28 @@ mod tests {
             assert_eq!(store.results[0].trust, "skipped");
             assert_eq!(store.results[0].state, "ok");
             assert_eq!(store.results[0].name, "remote.zip");
+            assert!(!store.results[0].host.is_empty());
+            assert_eq!(store.results[0].reason, "通用下载不做校验");
+            assert_eq!(store.results[0].retry, 0);
         }
+    }
+
+    #[test]
+    fn tasks_endpoints_require_secret_and_validate_action() {
+        let s = "s".repeat(32);
+        let no_auth = call(test_ctx(&s), "GET /tasks HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(no_auth.starts_with("HTTP/1.1 401"), "{}", no_auth);
+        let bad = call(test_ctx(&s), &format!(
+            "POST /tasks/action HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, r#"{"id":"a","action":"explode"}"#.len(), r#"{"id":"a","action":"explode"}"#));
+        assert!(bad.starts_with("HTTP/1.1 400"), "{}", bad);
+        let bad_id = call(test_ctx(&s), &format!(
+            "POST /tasks/action HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, r#"{"id":"../x","action":"pause"}"#.len(), r#"{"id":"../x","action":"pause"}"#));
+        assert!(bad_id.starts_with("HTTP/1.1 400"), "{}", bad_id);
+        let st = call(test_ctx(&s), &format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
+        assert!(st.contains("\"tasks\""), "{}", st);
     }
 
     #[test]
@@ -1839,6 +2053,7 @@ mod tests {
             size: 0,
             ts: crate::now_ms(),
             kind: String::new(),
+            origin_url: String::new(), mirrors: Vec::new(), attempt: 0,
         });
     }
 

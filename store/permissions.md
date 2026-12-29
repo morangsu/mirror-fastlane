@@ -99,23 +99,32 @@ The only remote data is an optional mirror list, which is parsed as JSON with a 
 
 ---
 
-## 2026-12-28 新增：通用下载接管与资源嗅探（可选功能）
+## 2026-12-28 更新：GitHub-only 页面增强（移除嗅探与全站接管）
 
-以下权限均为**可选、默认不申请**；仅当用户在设置页主动选择「所有 https 网站下载」或开启「资源嗅探」时，才在点击手势中请求。拒绝不影响 GitHub 镜像、哈希校验等原有功能。
+本扩展只处理 GitHub 下载；不再申请 `scripting`，不再提供全站 https 接管或网页资源嗅探。以下均为可选、默认不申请。
 
 ### contextMenus
 
 ```
-Adds one context-menu item ("Download with Mirror Fastlane (Gopeed)") on links, videos, audio and images. Clicking it sends the chosen URL to the local companion service; it performs no action unless the user clicks it.
+Adds two context-menu items on links: "Copy mirror link (GitHub)" and "Download with Mirror Fastlane (Gopeed)". They only act when the user clicks them and only handle GitHub release / archive / raw links.
 ```
 
-### Optional webRequest / scripting / webRequestBlocking and https://*/* host permission
+### Optional webRequest（仅 raw 失败率统计）
 
 ```
-Requested only from a user click when the user enables download takeover for all HTTPS sites or enables resource sniffing:
-- webRequest: observe request headers (Cookie/Referer/Authorization/User-Agent/Accept/Accept-Language; Origin is not forwarded) for the download being taken over and for media requests discovered by sniffing, and observe media/archive response MIME/size; on Firefox, blocking onHeadersReceived is used only to detect Content-Disposition: attachment downloads and cancel them once they are handed to the local service.
-- scripting: dynamically register a small isolated-world bridge script on https pages only while sniffing is enabled (it scans the page DOM / performance entries for media URLs for the user to choose; no page-world script is injected and page JavaScript is not modified); it is unregistered when sniffing is turned off or permission is revoked.
-- https://*/* (optional host permission): needed to read or intercept the requests above on sites other than GitHub. No request is made to any remote server by the extension for these features; data goes only to 127.0.0.1:19317. Captured headers are kept in memory for at most 60 seconds and consumed once.
+Requested only from a user click when the user enables raw file acceleration. Used solely to count success/failure status codes of raw.githubusercontent.com requests so a failing mirror can be re-tested; no request bodies or page content are read, and no other sites are observed.
+```
+
+### Optional notifications
+
+```
+Used only to show the result of a SHA-256 verification as a browser notification. Declining does not affect downloads or verification.
+```
+
+### Optional host permission https://*/*（仅用于逐域授权镜像）
+
+```
+Declared as an optional host permission only so the user can grant individual mirror domains one by one from the options page (mirror list changes over time). The extension never requests all-sites access; it requests specific mirror origins and raw.githubusercontent.com only. No page content is read from mirror domains.
 ```
 
 ---

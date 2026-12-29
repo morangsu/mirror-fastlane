@@ -28,6 +28,15 @@ pub struct Intent {
     /// 任务类型：空/`github` = 镜像 + 哈希校验；`generic` = 通用下载（完成时不做 SHA-256）
     #[serde(default)]
     pub kind: String,
+    /// 原始 GitHub 官方链接（镜像 URL 是 `<mirror>/<origin_url>`），失败换源时用来重建 URL
+    #[serde(default)]
+    pub origin_url: String,
+    /// 候选镜像 base（按健康分排序，最多 6 个）；失败时依次尝试
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    /// 已经换源重试的次数（0 = 首次任务）
+    #[serde(default)]
+    pub attempt: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +47,21 @@ pub struct ResultEntry {
     pub state: String,
     pub trust: String,
     pub ts: i64,
+    /// 本次任务使用的镜像 host（归因用）
+    #[serde(default)]
+    pub host: String,
+    /// 扩展传入的期望哈希（失败/冲突时便于排查）
+    #[serde(default)]
+    pub expected: String,
+    /// 官方资产大小（字节；0 = 未知）
+    #[serde(default)]
+    pub size: i64,
+    /// 可读原因：大小异常 / 校验标签 / 下载失败说明
+    #[serde(default)]
+    pub reason: String,
+    /// 换源重试次数
+    #[serde(default)]
+    pub retry: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -98,7 +122,7 @@ mod tests {
     fn intent(id: &str, ts: i64) -> Intent {
         Intent { task_id: id.into(), name: "a.zip".into(), url: "https://github.com/o/r/a.zip".into(),
             expected: "a".repeat(64), source: "api-digest".into(), repo: "o/r".into(), tag: "v1".into(),
-            asset_id: 42, size: 100, ts, kind: "github".into() }
+            asset_id: 42, size: 100, ts, kind: "github".into(), origin_url: String::new(), mirrors: Vec::new(), attempt: 0 }
     }
 
     #[test]
@@ -116,7 +140,8 @@ mod tests {
         let mut s = IntentStore::default();
         for i in 1..=5 {
             s.push_result(ResultEntry { task_id: i.to_string(), name: "a".into(), actual: "b".into(),
-                state: "ok".into(), trust: "pass".into(), ts: i * 100 });
+                state: "ok".into(), trust: "pass".into(), ts: i * 100,
+                host: String::new(), expected: String::new(), size: 0, reason: String::new(), retry: 0 });
         }
         assert_eq!(s.results_since(300).len(), 2);
         assert_eq!(s.results_since(500).len(), 0);

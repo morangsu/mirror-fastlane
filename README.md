@@ -13,6 +13,9 @@ GitHub 下载慢、动不动断线的时候，让下载链接自动走可用的�
 - 镜像挂了会自己换：真实下载中断、raw 请求失败率过高都会触发重新测速。
 - 可以设生效时段（比如只在 20:00–02:00 用），时段外完全不改写，全部走主站。
 - 可选哈希校验：下载完自动比对官方 SHA-256，对不上会弹通知。
+- 弹窗任务中心：查看 Gopeed 进行中任务（进度 / 速度 / 暂停 / 继续 / 取消）与最近校验结论（含使用镜像与原因）。
+- GitHub 页面增强：release / archive 旁新增「镜像下载」链接、Code 弹窗显示镜像 clone 地址、右键复制镜像链接；私有仓库自动绕开镜像。
+- 只处理 GitHub：其他站点下载交给 Gopeed 官方浏览器插件，网页嗅探交给猫抓 / FetchV 等专门插件。
 
 ## 它不是什么
 
@@ -59,16 +62,19 @@ node build.mjs   # 产出 dist/edge、dist/firefox
 
    完成后以**普通权限**启动服务并弹窗汇总各浏览器扩展与 Gopeed 的配置结果；之后开机登录直接以普通权限运行，**再次双击 exe 会打开设置窗口**（同时弹一个可关闭的启动提示 toast），可以改 Gopeed 路径、自动拉起/退出、下载目录、API 令牌，以及勾选/取消要自动安装扩展的浏览器（保存后按需再申请一次管理员权限应用策略）。**exe 相关配置只在 exe 设置窗口或直接编辑 `config.json` 修改**，扩展设置页只读展示本机服务状态并自动领取密钥。点击下载时服务会自动以隐藏窗口拉起 Gopeed，下载与校验完成后自动结束它拉起的进程（用户手动打开的 Gopeed 不受影响）。详见 [哈希校验说明](docs/hash-verify.md)。
 
-## 通用下载接管与资源嗅探（可选）
+## GitHub 页面增强与私有仓库保护
 
-默认只接管 GitHub 下载链接（镜像 + SHA-256 校验）；可在扩展设置页「下载接管与资源嗅探」按需打开：
+本扩展**只处理 GitHub 下载**；其他站点下载请使用 Gopeed 官方浏览器插件，网页资源嗅探请使用猫抓 / FetchV 等专门插件（再由它们交给 Gopeed）。本扩展不再接管全站下载、不做网页嗅探。
 
-- **通用下载接管**：接管模式选「所有 https 网站下载」后，浏览器触发的下载（Chrome/Edge `downloads` 事件、Firefox 阻塞式 `webRequest` 附件识别）会暂停并交给本机服务 → Gopeed；成功后取消浏览器下载项，失败/超时恢复原生下载，不产生双份文件。GitHub 域名始终继续走原有镜像与校验链路。默认排除 html/pdf/json 等直接展示类型，可配置最小大小、排除域名、排除扩展名。
-- **请求头透传**：`webRequest` 捕获的 Cookie / Referer / Authorization / User-Agent / Accept / Accept-Language 仅保存在扩展内存（60 秒过期、单次消费、不写日志），只发往本机服务（`127.0.0.1:19317`）；本机服务再次按白名单校验后随 Gopeed `resolve` 的 `req.extra.header` 透传（并强制 `Accept-Encoding: identity`）。
-- **右键菜单**：链接 / 视频 / 音频 / 图片 → 「用 Mirror Fastlane 下载（Gopeed）」。
-- **资源嗅探**：开启后动态注册隔离世界的 `content/sniff-bridge.js`（只扫描 DOM 媒体/链接与 performance 资源条目，不向页面 MAIN world 注入脚本、不改写页面 JS），并用 `webRequest` 观察媒体/流媒体/压缩包 MIME；过滤带 `Content-Range` 的响应、`m4s`/`ts` 等分片以及过小的纯 MIME 响应，避免分片挤掉真正的媒体主文件。候选只存在本机会话存储（单页最多 50 条、30 分钟过期），在弹窗「本页资源」中列表展示，用户点「下载」才提交。直链媒体 / HLS / DASH 会提交给 Gopeed；若 Gopeed 不支持某类型（如 DASH）或需要特殊请求头且解析失败，弹窗会显示提交失败原因，不影响已发现列表。
-- **权限按需申请**：开启「所有 https 网站」或「资源嗅探」时，才在点击手势中申请 `https://*/*`、`webRequest`、`scripting`（Firefox 另加 `webRequestBlocking`）；默认安装不增加任何主机权限弹窗。原 GitHub 专属 `api.github.com` 权限逻辑不变。
-- **安全边界**：`/dispatch` 的 `kind:"generic"` 只接受 https 公网地址，拒绝用户名密码、尾部点/数字简写（如 `localhost.`、`127.1`、`0x7f.0.0.1`）与私网/回环/链路本地 IP（SSRF 字面量校验），请求头白名单/条数/大小限制；本机服务仍要求 `X-MFL-Client` 与扩展 Origin。注意：仅按 URL 主机名做字面量校验，不解析 DNS，也不拦截目标站点自身 302 重定向到内网的情况；`Cookie`/`Authorization` 在 Gopeed 跟随跨域重定向时是否外发取决于 Gopeed 的重定向策略。通用下载完成后**不做 SHA-256**（无期望值可比对），只推送完成/失败结果。
+- **任务中心**：弹窗显示 Gopeed 进行中任务（进度、速度、暂停 / 继续 / 取消）与最近校验结果（结论、使用镜像、原因）；本机服务新增 `GET /tasks` 与 `POST /tasks/action`。
+- **私有仓库保护**：识别到私有仓库时，为当前标签页添加会话级 DNR `allow` 规则，该页的 release / archive / raw 不改写、不接管、不显示镜像链接。
+- **页面「镜像下载」链接**：在 release / archive 链接旁新增直达镜像的链接（不改原链接），方便 IDM / 迅雷 / 浏览器原生下载；该链接不经过校验。
+- **镜像 clone 地址**：仓库 Code 弹窗显示镜像 clone 地址与复制按钮；只在镜像声明 `clone` 能力时显示。
+- **右键菜单**：GitHub 链接上提供「复制镜像链接」与「用镜像快车道下载（Gopeed）」。
+- **镜像能力标签**：清单每条镜像可声明 `release` / `archive` / `raw` / `clone` / `gist`；规则与页面入口按能力选镜像。
+- **失败自动换源**：GitHub 直连任务失败时，本机服务按候选镜像健康顺序自动换下一个镜像重建任务（最多 2 次），并透传期望 SHA-256 给 Gopeed 原生校验。
+- **显式转交**：`mirror-fastlane.exe --enqueue <url> [--name x] [--header "K: V"]... [--source tag]` 可把任意 https 公网链接显式交给 Gopeed（`kind:"generic"`，不做 SHA-256）；供脚本或嗅探插件的「外部程序调用」使用。
+- **安全边界**：`/dispatch` 的 `kind:"generic"` 只接受 https 公网地址，拒绝用户名密码、尾部点/数字简写（如 `localhost.`、`127.1`、`0x7f.0.0.1`）与私网/回环/链路本地 IP（SSRF 字面量校验），请求头白名单/条数/大小限制；本机服务仍要求 `X-MFL-Client` 与扩展 Origin。通用下载完成后**不做 SHA-256**（无期望值可比对），只推送完成/失败结果。
 
 ## 检查更新
 
@@ -114,8 +120,8 @@ node build.mjs   # 产出 dist/edge、dist/firefox
 | `declarativeNetRequest` | 改写下载地址 |
 | `downloads` | 监听下载中断用于换镜像 |
 | `host_permissions`（github.com / codeload.github.com / 127.0.0.1:19317） | 改写目标、发起方与本机 Mirror Fastlane 服务；本机通信需安装脚本生成的随机密钥，不接触 Gopeed 令牌 |
-| 可选的镜像域名授权 | 逐个域名按需申请，安装时不索取 |
-| 可选的 `webRequest` | 默认不申请；开启 raw 加速时在点击当下申请，只看 URL 与状态码 |
+| 可选的镜像域名授权 | 逐个域名按需申请，安装时不索取（声明 `https://*/*` 可选主机权限只为能按需申请任意镜像域名，不会默认访问所有站点） |
+| 可选的 `webRequest` | 默认不申请；开启 raw 加速时在点击当下申请，只用于 raw 失败率统计（URL 与状态码） |
 | 可选的 `notifications` | 默认不申请；用于把新的哈希校验结论弹成浏览器通知；拒绝不影响核心功能 |
 
 ## 更多

@@ -777,24 +777,9 @@ ok('校验页与弹窗复用 poll-outbox 返回的 hashState 并强制刷新直�
   readFileSync(join(ROOT, 'verify', 'verify.js'), 'utf8').includes('loadHistory(p && p.hashState)') &&
   readFileSync(join(ROOT, 'popup', 'popup.js'), 'utf8').includes("type: 'direct-status', force: true"));
 
-/* ---------------------- 13. 通用下载接管 / 嗅探 ---------------------- */
+/* ---------------------- 13. GitHub-only 能力 / 页面增强 ---------------------- */
 
-group('13. 通用下载接管 / 嗅探');
-const hcMod = await import('../lib/header-cache.js');
-const ssMod = await import('../lib/sniff-store.js');
-const createHeaderCache = (hcMod.default || hcMod).createHeaderCache;
-const createSniffStore = (ssMod.default || ssMod).createSniffStore;
-const TK = over => Object.assign({ takeover: { mode: 'all-https', minBytes: 1024, excludeHosts: ['*.skip.test'], excludeExts: ['pdf'] } }, over || {});
-ok('接管：普通 https 下载允许', MFL.shouldTakeoverDownload({ url: 'https://example.com/a.zip', filename: 'a.zip', size: 5000 }, TK()).take);
-eq('接管：默认仅 GitHub 不接管', MFL.shouldTakeoverDownload({ url: 'https://example.com/a.zip', size: 5000 }, MFL.DEFAULT_SETTINGS).reason, 'mode');
-eq('接管：GitHub 主机排除', MFL.shouldTakeoverDownload({ url: 'https://github.com/a/b/releases/download/v1/x.zip', size: 5000 }, TK()).reason, 'github');
-eq('接管：镜像包装的 GitHub 链接排除', MFL.shouldTakeoverDownload({ url: 'https://ghfast.top/https://github.com/a/b/releases/download/v1/x.zip', size: 5000 }, TK()).reason, 'github');
-eq('接管：http 排除', MFL.shouldTakeoverDownload({ url: 'http://example.com/a.zip', size: 5000 }, TK()).reason, 'scheme');
-eq('接管：私网排除', MFL.shouldTakeoverDownload({ url: 'https://192.168.1.2/a.zip', size: 5000 }, TK()).reason, 'private-host');
-eq('接管：排除域名通配', MFL.shouldTakeoverDownload({ url: 'https://a.skip.test/x.zip', size: 5000 }, TK()).reason, 'excluded-host');
-eq('接管：排除扩展名', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.pdf', filename: 'a.pdf', size: 5000 }, TK()).reason, 'excluded-ext');
-eq('接管：小于阈值放行给浏览器', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.zip', size: 100 }, TK()).reason, 'too-small');
-eq('接管：未知大小仍接管', MFL.shouldTakeoverDownload({ url: 'https://x.com/a.zip', size: -1 }, TK()).take, true);
+group('13. GitHub-only 能力 / 页面增强');
 ok('私网判断：IPv6/回环/单标签', MFL.isPrivateHostLiteral('::1') && MFL.isPrivateHostLiteral('[fe80::1]') && MFL.isPrivateHostLiteral('intranet') && !MFL.isPrivateHostLiteral('8.8.8.8'));
 ok('私网判断：尾部点与数字简写一律拦下',
   ['localhost.', 'printer.local.', '127.1', '0177.0.0.1', '0x7f.0.0.1', '127.0.0.1.', '127..0.1', '0']
@@ -802,83 +787,83 @@ ok('私网判断：尾部点与数字简写一律拦下',
   !MFL.isPrivateHostLiteral('example.com') && !MFL.isPrivateHostLiteral('8.8.8.8'));
 ok('私网判断：严格四段公网 IPv4 放行、非法段拒绝',
   !MFL.isPrivateHostLiteral('1.1.1.1') && MFL.isPrivateHostLiteral('256.1.1.1'));
-const takeoverOn = over => Object.assign({ enabled: true, takeover: { mode: 'all-https', minBytes: 0, excludeHosts: [], excludeExts: [] } }, over || {});
-eq('接管：总开关关闭时不接管', MFL.shouldTakeoverDownload({ url: 'https://example.com/a.zip', size: 5000 }, takeoverOn({ enabled: false })).reason, 'inactive');
-ok('生效时段判定（注入分钟数，不依赖运行时钟）',
-  MFL.isTakeoverAllowedNow(takeoverOn({ activeWindow: { enabled: true, start: '20:00', end: '02:00' } }), 23 * 60) === true &&
-  MFL.isTakeoverAllowedNow(takeoverOn({ activeWindow: { enabled: true, start: '20:00', end: '02:00' } }), 12 * 60) === false &&
-  MFL.isTakeoverAllowedNow(takeoverOn({ activeWindow: { enabled: false } }), 12 * 60) === true);
-const respHdrs = [{ name: 'Content-Disposition', value: 'attachment; filename="report.bin"' }, { name: 'Content-Length', value: '2048' }];
-const rv = MFL.shouldTakeoverResponse({ url: 'https://dl.example.com/get', statusCode: 200, responseHeaders: respHdrs }, TK());
-ok('Firefox 附件响应识别', rv.take && rv.fileName === 'report.bin' && rv.size === 2048);
-ok('Firefox 普通 HTML 不接管', !MFL.shouldTakeoverResponse({ url: 'https://x.com/', statusCode: 200, responseHeaders: [{ name: 'content-type', value: 'text/html' }] }, TK()).take);
-const respOff = MFL.shouldTakeoverResponse({ url: 'https://dl.example.com/get', statusCode: 200, responseHeaders: respHdrs }, takeoverOn({ enabled: false }));
-ok('Firefox 附件：总开关关闭时不接管', !respOff.take && respOff.reason === 'inactive', JSON.stringify(respOff));
-ok('响应头归一化导出可复用', MFL.headersToLowerMap([{ name: 'Content-Type', value: 'video/mp4' }])['content-type'] === 'video/mp4');
+
 const hdr = MFL.sanitizeDispatchHeaders({ cookie: 'a=b', Referer: 'https://r/', 'X-Evil': '1', Authorization: 'Bearer\r\nX', Origin: 'https://p.test/' });
 ok('请求头白名单与换行清洗', hdr.Cookie === 'a=b' && hdr.Referer === 'https://r/' && !('X-Evil' in hdr) && hdr.Authorization === 'Bearer X');
 ok('请求头白名单不再透传 Origin', !('Origin' in hdr));
-ok('嗅探分类：URL/MIME', MFL.classifySniffCandidate({ url: 'https://x.com/a/index.m3u8' }).type === 'hls' &&
-  MFL.sniffTypeFromMime('video/mp4') === 'video' && MFL.sniffTypeFromMime('application/vnd.apple.mpegurl') === 'hls' &&
-  !MFL.classifySniffCandidate({ url: 'http://x.com/a.mp4' }).ok && !MFL.classifySniffCandidate({ url: 'https://127.0.0.1/a.mp4' }).ok);
 
-const hc = createHeaderCache({ ttlMs: 1000, maxEntries: 3 });
-hc.put('r1', 'https://x.com/a.zip#frag', { cookie: 'c=1', referer: 'https://p/' }, 100);
-ok('HeaderCache：按 requestId 消费且一次有效', JSON.stringify(hc.peekByRequest('r1', 200)) === JSON.stringify({ cookie: 'c=1', referer: 'https://p/' }) &&
-  !!hc.consumeByRequest('r1', 300) && hc.consumeByRequest('r1', 400) === null);
-hc.put(undefined, 'https://x.com/b.zip', { cookie: 'c=2' }, 100);
-ok('HeaderCache：按 URL 消费', hc.takeByUrl('https://x.com/b.zip', 500).cookie === 'c=2' && hc.takeByUrl('https://x.com/b.zip', 600) === null);
-hc.put('r2', 'https://x.com/c.zip', { cookie: 'c=3' }, 100);
-ok('HeaderCache：过期失效', hc.takeByUrl('https://x.com/c.zip', 2000) === null);
+const capMirrors = [
+  { base: 'https://a.test', enabled: true, healthy: true, score: 9, capabilities: ['release', 'archive', 'raw', 'clone'] },
+  { base: 'https://b.test', enabled: true, healthy: true, score: 8, capabilities: ['release'] },
+  { base: 'https://c.test', enabled: true, healthy: true, score: 7 },
+];
+const pickedCap = MFL.chooseMirrors(capMirrors, { split: { enabled: true } });
+ok('能力标签：release/archive/clone 按能力选镜像',
+  pickedCap.primary.base === 'https://a.test' && pickedCap.archive.base === 'https://c.test' &&
+  !!pickedCap.clone && pickedCap.clone.base === 'https://a.test');
+ok('能力标签：无 clone 能力时不选 clone',
+  MFL.chooseMirrors([{ base: 'https://x.test', enabled: true, healthy: true, score: 1 }], { split: { enabled: true } }).clone === null);
+ok('能力标签：缺省按 release/archive/raw',
+  JSON.stringify(MFL.normalizeCapabilities(undefined)) === '["release","archive","raw"]' &&
+  MFL.mirrorSupports({ base: 'https://x.test' }, 'raw') && !MFL.mirrorSupports({ base: 'https://x.test' }, 'clone'));
+const rulesCap = MFL.buildRules(
+  [{ base: 'https://b.test', enabled: true, healthy: true, score: 9, capabilities: ['release'] }],
+  { split: { enabled: true }, codeload: { enabled: true }, raw: { enabled: true } });
+ok('规则：无 archive/raw 能力的镜像不生成对应规则', rulesCap.length === 1);
+ok('buildMirrorUrl 拼镜像链接',
+  MFL.buildMirrorUrl('https://ghfast.top/', 'https://github.com/o/r/releases/download/v1/a.zip') ===
+  'https://ghfast.top/https://github.com/o/r/releases/download/v1/a.zip');
+const allowRule = MFL.buildPrivateRepoAllowRule(12);
+ok('私有仓库会话 allow 规则',
+  !!allowRule && allowRule.id === MFL.privateRepoRuleId(12) && allowRule.priority > 100 &&
+  allowRule.action.type === 'allow' && allowRule.condition.tabIds[0] === 12 &&
+  allowRule.condition.regexFilter.includes('github\\.com') && allowRule.condition.resourceTypes.includes('main_frame'));
 
-const ss = createSniffStore({ maxPerTab: 2, ttlMs: 1000 });
-const c1 = ss.add({ url: 'https://v.example.com/a.mp4', tabId: 7, kind: 'video', from: 'net' }, 100);
-const c1b = ss.add({ url: 'https://v.example.com/a.mp4#x', tabId: 7, kind: 'video', mime: 'video/mp4', size: 999, from: 'net' }, 150);
-ok('SniffStore：同 URL 合并去重', c1b.added === false && ss.list(7, 160).length === 1 && ss.list(7, 160)[0].size === 999);
-ss.add({ url: 'https://v.example.com/b.m3u8', tabId: 7, kind: 'hls' }, 170);
-ss.add({ url: 'https://v.example.com/c.zip', tabId: 7, kind: 'archive' }, 180);
-ok('SniffStore：单页上限淘汰最旧', ss.list(7, 190).length === 2 && !ss.list(7, 190).some(x => x.url.endsWith('a.mp4')));
-ok('SniffStore：TTL 过期', ss.list(7, 5000).length === 0);
-const ss2 = createSniffStore({ maxPerTab: 5, ttlMs: 10000 });
-ss2.add({ url: 'https://v.example.com/z.zip', tabId: 3, kind: 'archive' }, 100);
-const snap = ss2.serialize(150);
-const ss3 = createSniffStore({ maxPerTab: 5, ttlMs: 10000 });
-ss3.hydrate(snap, 200);
-ok('SniffStore：serialize/hydrate 往返', ss3.list(3, 300).length === 1 && ss3.list(3, 300)[0].url === 'https://v.example.com/z.zip');
-ok('SniffStore：清理标签页', ss3.clearTab(3) === 1 && ss3.list(3, 300).length === 0);
+const def = MFL.DEFAULT_SETTINGS;
+ok('默认设置：只保留 GitHub 相关开关',
+  !('takeover' in def) && !('sniff' in def) && def.privateRepoProtection.enabled === true &&
+  def.pageLinks.mirrorLink === true && def.pageLinks.clone === true && def.contextMenu.enabled === true);
 
 const optSrcNew = readFileSync(join(ROOT, 'options', 'options.js'), 'utf8');
 const optHtmlNew = readFileSync(join(ROOT, 'options', 'options.html'), 'utf8');
+const contentSrcNew = readFileSync(join(ROOT, 'content', 'content.js'), 'utf8');
+const popupHtmlNew = readFileSync(join(ROOT, 'popup', 'popup.html'), 'utf8');
+const popupJsNew = readFileSync(join(ROOT, 'popup', 'popup.js'), 'utf8');
+const buildSrcNew = readFileSync(join(ROOT, 'build.mjs'), 'utf8');
+const mfNow = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
+const mirrorsDoc = JSON.parse(readFileSync(join(ROOT, 'data', 'builtin-mirrors.json'), 'utf8'));
+
 ok('设置页不再编辑 exe 配置（无保存/探测/令牌输入）', !optSrcNew.includes("svcRequest('POST'") && !optHtmlNew.includes('svcSave') &&
   !optHtmlNew.includes('svcGopeedPath') && !optHtmlNew.includes('svcApiToken'));
-ok('设置页提供下载接管与嗅探设置', optHtmlNew.includes('takeoverMode') && optHtmlNew.includes('sniffEnabled') &&
-  optHtmlNew.includes('ctxMenuEnabled') && optSrcNew.includes('ext.permissions.request(req)'));
-ok('后台：generic dispatch 与能力检测', bgSrc.includes("kind: 'generic'") && bgSrc.includes("caps.indexOf('dispatch-generic')") &&
-  bgSrc.includes('WR.onBeforeSendHeaders.addListener'));
-ok('后台：Chrome downloads 接管、右键菜单与嗅探', bgSrc.includes('function takeoverDownloadById') &&
-  bgSrc.includes("'mfl-download'") && bgSrc.includes('function syncSniffScripts') && bgSrc.includes("'sniff-candidate'"));
-ok('后台：冷启动事件 await 设置而非依赖 null 快照',
-  bgSrc.includes('function loadSettingsCached()') && bgSrc.includes('await loadSettingsCached()') &&
-  !bgSrc.includes('if (!s || !(s.takeover && s.takeover.mode === \'all-https\')) return;\n    takeoverDownloadById'));
-ok('后台：嗅探脚本用 getRegisteredContentScripts 避免重复注册并显式注销',
-  bgSrc.includes('getRegisteredContentScripts') && bgSrc.includes('persistAcrossSessions: false') &&
-  !bgSrc.includes("world: 'MAIN'") && bgSrc.includes("reason: 'sniff-disabled'"));
-ok('后台：Firefox 阻塞监听先 removeListener 再重挂',
-  bgSrc.includes('firefoxBlockingHandler') && bgSrc.includes('removeListener(firefoxBlockingHandler)'));
-ok('后台：嗅探过滤 Content-Range/分片且右键菜单用会话状态防重建',
-  bgSrc.includes("if (h['content-range']) return;") && bgSrc.includes('CTX_MENU_SESSION_KEY') &&
-  bgSrc.includes('removeAllContextMenus'));
-const mfNow = JSON.parse(readFileSync(join(ROOT, 'manifest.json'), 'utf8'));
-ok('manifest：contextMenus/scripting/新模块，且不再暴露 MAIN world 资源', mfNow.permissions.includes('contextMenus') &&
-  mfNow.optional_permissions.includes('scripting') && !('web_accessible_resources' in mfNow) &&
-  mfNow.background.scripts.includes('lib/header-cache.js') && mfNow.background.scripts.includes('lib/sniff-store.js'));
-ok('构建脚本：不再复制 inject 目录，Firefox 仍加 webRequestBlocking',
-  !readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes("'inject'") &&
-  readFileSync(join(ROOT, 'build.mjs'), 'utf8').includes('webRequestBlocking'));
-const bridgeSrcNew = readFileSync(join(ROOT, 'content', 'sniff-bridge.js'), 'utf8');
-ok('嗅探只保留隔离世界桥接，不再注入页面脚本或 postMessage 转发',
-  existsSync(join(ROOT, 'content', 'sniff-bridge.js')) && !existsSync(join(ROOT, 'inject')) &&
-  !bridgeSrcNew.includes("addEventListener('message'") && !bridgeSrcNew.includes('postMessage'));
+ok('设置页：GitHub 页面与保护设置（无嗅探/全站接管）',
+  optHtmlNew.includes('privateRepoProtection') && optHtmlNew.includes('pageMirrorLink') && optHtmlNew.includes('pageCloneLink') &&
+  optHtmlNew.includes('ctxMenuEnabled') && !optHtmlNew.includes('sniffEnabled') && !optHtmlNew.includes('takeoverMode'));
+ok('设置页：镜像列表显示能力标签', optSrcNew.includes('CAP_LABEL') && optSrcNew.includes('normalizeCapabilities'));
+ok('后台：任务中心与私有仓库会话规则',
+  bgSrc.includes("'tasks'") && bgSrc.includes("'task-action'") && bgSrc.includes("'private-repo'") &&
+  bgSrc.includes('setPrivateRepoRule') && bgSrc.includes('mfl-copy') &&
+  !bgSrc.includes('function syncSniffScripts') && !bgSrc.includes('takeoverDownloadById'));
+ok('后台：不再包含嗅探/全站接管/阻塞式监听',
+  !bgSrc.includes("'sniff-candidate'") && !bgSrc.includes('sniffStore') && !bgSrc.includes('headerCache') &&
+  !bgSrc.includes('onDeterminingFilename') && !bgSrc.includes('webRequestBlocking'));
+ok('内容脚本：私有仓库检测、镜像下载链接、clone 地址',
+  contentSrcNew.includes('detectPrivateRepo') && contentSrcNew.includes('mfl-mirror-link') &&
+  contentSrcNew.includes('mfl-clone-box') && contentSrcNew.includes("data-mfl-direct") && contentSrcNew.includes("mfl-copy"));
+ok('弹窗：任务中心替代本页资源',
+  popupHtmlNew.includes('taskCard') && popupJsNew.includes('refreshTasks') && popupJsNew.includes("type: 'tasks'") &&
+  !popupHtmlNew.includes('sniffCard') && !popupJsNew.includes('sniff-list'));
+ok('manifest：移除 scripting 与嗅探模块，保留 contextMenus',
+  mfNow.permissions.includes('contextMenus') && !mfNow.optional_permissions.includes('scripting') &&
+  !mfNow.background.scripts.includes('lib/header-cache.js') && !mfNow.background.scripts.includes('lib/sniff-store.js') &&
+  !('web_accessible_resources' in mfNow));
+ok('文件已删除：sniff-bridge / sniff-store / header-cache',
+  !existsSync(join(ROOT, 'content', 'sniff-bridge.js')) &&
+  !existsSync(join(ROOT, 'lib', 'sniff-store.js')) && !existsSync(join(ROOT, 'lib', 'header-cache.js')));
+ok('构建脚本不再添加 webRequestBlocking', !buildSrcNew.includes('webRequestBlocking'));
+ok('清单：每条镜像带能力标签',
+  Array.isArray(mirrorsDoc.mirrors) && mirrorsDoc.mirrors.length > 0 &&
+  mirrorsDoc.mirrors.every(m => Array.isArray(m.capabilities) && m.capabilities.includes('release')) &&
+  mirrorsDoc.mirrors.some(m => m.capabilities.includes('clone')));
 
 /* -------------------------------- 汇总 -------------------------------- */
 

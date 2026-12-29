@@ -212,5 +212,11 @@
   },
   "ctxDownload": {
     "message": "Download with Mirror Fastlane (Gopeed)"
+  },
+  "ctxCopyMirror": {
+    "message": "Copy mirror link (GitHub)"
+  },
+  "ctxDownloadGh": {
+    "message": "Download with Mirror Fastlane (Gopeed)"
   }
 }

@@ -23,21 +23,21 @@ node build.mjs          # 产出 dist/edge、dist/firefox、dist/debug（debug �
 
 ```bash
 npm test                       # 全套（build + 下面 10 组）
-node test/run-tests.mjs        # 纯逻辑 + 清单完整性 + 合规扫描 + 发布防呆（290 项）
-node test/debug-log-test.mjs   # 调试日志并发写入与脱敏（7 项）
-node test/content-state-test.mjs # 内容脚本直连接管（15 项）
-node test/refresh-mirrors-test.mjs # 清单刷新脚本：精选保留 / 整段覆盖 / 空源拒绝（10 项）
+node test/run-tests.mjs        # 纯逻辑 + 清单完整性 + 合规扫描 + 发布防呆（309 项）
+node test/debug-log-test.mjs   # 调试日志并发写入与脱敏（4 项）
+node test/content-state-test.mjs # 内容脚本直连接管（20 项）
+node test/refresh-mirrors-test.mjs # 清单刷新脚本：精选保留 / 整段覆盖 / 空源拒绝（39 项）
 node test/webhook-listener-test.mjs # 旧版 Node 监听逻辑（20 项）
-node test/browser-smoke.mjs    # 真浏览器加载扩展，校验规则/设置页/校验页（42 项）
-node test/redirect-check.mjs   # 端到端：github 链接确实被 302 到镜像（18 项）
-node test/dispatch-e2e.mjs     # 端到端：扩展直连 /dispatch 创建任务，不写 task.json（14 项）
+node test/browser-smoke.mjs    # 真浏览器加载扩展，校验规则/设置页/校验页（44 项）
+node test/redirect-check.mjs   # 端到端：github 链接确实被 302 到镜像（10 项）
+node test/dispatch-e2e.mjs     # 端到端：扩展直连 /dispatch 创建任务，不写 task.json（19 项）
 node test/run-ps-tests.mjs     # 脚本逻辑（95 项断言，自动找 pwsh / powershell）
-node test/verify-release-test.mjs # 发版体检自身的回归（8 项，纯临时目录）
-cargo test --offline --manifest-path tools/mirror-fastlane/Cargo.toml # Rust 单测（27 项）
+node test/verify-release-test.mjs # 发版体检自身的回归（9 项，纯临时目录）
+cargo test --offline --manifest-path tools/mirror-fastlane/Cargo.toml # Rust 单测（86 项）
 npx --yes web-ext lint --source-dir dist/firefox   # Firefox 上架前静态检查
 ```
 
-Node 侧合计 **519 项**（290 单测 + 7 日志 + 15 内容脚本 + 10 清单刷新 + 20 Node 监听 + 42 冒烟 + 18 改写 + 14 dispatch 端到端 + 95 hook + 8 体检回归），Rust 侧另有 27 项单测。
+Node 侧合计 **569 项**（309 单测 + 4 日志 + 20 内容脚本 + 39 清单刷新 + 20 Node 监听 + 44 冒烟 + 10 改写 + 19 dispatch 端到端 + 95 hook + 9 体检回归），Rust 侧另有 86 项单测。
 
 `test/run-ps-tests.mjs` 会自动找 `pwsh` 或 `powershell`，在临时目录里跑完全部用例：
 
@@ -65,7 +65,7 @@ Node 侧合计 **519 项**（290 单测 + 7 日志 + 15 内容脚本 + 10 清单
 
 ### CI
 
-`.github/workflows/test.yml`：push / PR 跑纯 Node 测试（构建、逻辑单测、schema、发版体检回归）；另外用 Chrome for Testing + Xvfb 跑一遍 42 项真浏览器冒烟，**该步骤是顾问式的**（`continue-on-error`）—— Chrome 157 在 runner 容器里不会把本扩展的 MV3 service worker 暴露成 CDP 目标，扩展装得上、设置页开得了，但冒烟依赖的 SW 会话断言跑不了，所以只保证能跑、日志可查，不阻塞合并。本机的冒烟仍是阻塞式。
+`.github/workflows/test.yml`：push / PR 跑纯 Node 测试（构建、逻辑单测、schema、发版体检回归）；另外用 Chrome for Testing + Xvfb 跑一遍 44 项真浏览器冒烟，**该步骤是顾问式的**（`continue-on-error`）—— Chrome 157 在 runner 容器里不会把本扩展的 MV3 service worker 暴露成 CDP 目标，扩展装得上、设置页开得了，但冒烟依赖的 SW 会话断言跑不了，所以只保证能跑、日志可查，不阻塞合并。本机的冒烟仍是阻塞式。
 
 `.github/workflows/update-mirrors.yml`：每天按 `git.mxg.pub` 的 success 列表刷新 `data/builtin-mirrors.json`，校验 schema 并用 `node tools/sign-mirrors.mjs --verify` 验签通过才提交。清单的合并规则见 [how-it-works.md](./how-it-works.md#清单会自动更新)。
 
@@ -87,8 +87,8 @@ npm run store       # build + logo + 截图 + 打包，一步生成 store/packag
 npm run pack        # 只重新打包（不重拍截图）
 
 # 也可手工打包（不依赖脚本自带的 zip 实现）：
-Compress-Archive -Path dist\edge\*    -DestinationPath mirror-fastlane-edge-1.5.0.zip -Force
-Compress-Archive -Path dist\firefox\* -DestinationPath mirror-fastlane-firefox-1.5.0.zip -Force
+Compress-Archive -Path dist\edge\*    -DestinationPath mirror-fastlane-edge-1.7.0.zip -Force
+Compress-Archive -Path dist\firefox\* -DestinationPath mirror-fastlane-firefox-1.7.0.zip -Force
 ```
 
 发布顺序是 **提交 → 重新 pack（只刷新 `build-info.json` 里的 commit）→ 打 tag**；顺序反了 tag 会指向上一个提交。

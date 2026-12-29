@@ -195,10 +195,6 @@ function buildAll() {
     delete mf.minimum_chrome_version;
     // Firefox 不支持 background.service_worker
     mf.background = { scripts: mf.background.scripts };
-    // Firefox 的阻塞式 webRequest（下载接管）需要单独的可选权限；Chromium MV3 不声明
-    const opt = Array.isArray(mf.optional_permissions) ? mf.optional_permissions.slice() : [];
-    if (opt.includes('webRequest') && !opt.includes('webRequestBlocking')) opt.push('webRequestBlocking');
-    mf.optional_permissions = opt;
   }, { production: true });
 
   // 调试构建：与 edge 相同，但带 debug:true（打开日志面板）并改成一眼能认出的名字。

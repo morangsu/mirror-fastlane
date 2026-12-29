@@ -211,5 +211,11 @@
   },
   "ctxDownload": {
     "message": "用 Mirror Fastlane 下载（Gopeed）"
+  },
+  "ctxCopyMirror": {
+    "message": "复制镜像链接（GitHub）"
+  },
+  "ctxDownloadGh": {
+    "message": "用镜像快车道下载（Gopeed）"
   }
 }

@@ -7,7 +7,7 @@
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
   body {
-    width: 300px; margin: 0; padding: 14px 16px 12px;
+    width: 320px; margin: 0; padding: 14px 16px 12px;
     font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
     background: #ffffff; color: #1f2328;
   }
@@ -32,19 +32,26 @@
   button:hover { background: #eaeef2; }
   button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
   button.primary:hover { background: #1a5fd0; }
+  button:disabled { opacity: .55; cursor: default; }
   .switch { display: flex; align-items: center; gap: 8px; }
   .hint { margin-top: 10px; font-size: 11.5px; color: #57606a; }
 
-  .sniff-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 0; border-top: 1px solid #d8dee4; }
-  .sniff-item:first-child { border-top: 0; }
-  .sniff-info { min-width: 0; flex: 1; }
-  .sniff-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sniff-meta { font-size: 11px; color: #57606a; }
-  .sniff-item button { flex: 0 0 auto; padding: 2px 8px; font-size: 11px; }
-  #sniffClear { flex: 0 0 auto; padding: 2px 8px; font-size: 11px; }
+  .task-card { margin-top: 10px; }
+  .task-head { display: flex; justify-content: space-between; align-items: center; padding: 0 0 4px; }
+  .task-head button { flex: 0 0 auto; padding: 2px 8px; font-size: 11px; }
+  .task-item { padding: 6px 0; border-top: 1px solid #d8dee4; }
+  .task-item:first-child { border-top: 0; }
+  .task-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-meta { display: flex; justify-content: space-between; gap: 8px; font-size: 11px; color: #57606a; margin-top: 2px; }
+  .task-actions { display: flex; gap: 6px; margin-top: 4px; }
+  .task-actions button { flex: 0 0 auto; padding: 1px 8px; font-size: 11px; }
+  .bar { height: 4px; border-radius: 2px; background: #d8dee4; overflow: hidden; margin-top: 4px; }
+  .bar > i { display: block; height: 100%; background: #1f6feb; }
+  .result-item { padding: 5px 0; border-top: 1px solid #d8dee4; font-size: 11.5px; }
+  .result-item:first-child { border-top: 0; }
+  .result-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .result-meta { color: #57606a; font-size: 11px; margin-top: 1px; }
 
-  /* 深色：必须放在最后。放前面会被后面的同名规则按"后来居上"覆盖掉——
-     之前就是这样，按钮还是浅底，配上继承来的浅色文字，等于白底白字。 */
   @media (prefers-color-scheme: dark) {
     body { background: #1c2128; color: #e6edf3; }
     .card { background: #22272e; border-color: #30363d; }
@@ -58,8 +65,9 @@
     .val.ok { color: #3fb950; }
     .val.warn { color: #d29922; }
     .val.fail { color: #f85149; }
-    .sniff-item { border-color: #30363d; }
-    .sniff-meta { color: #8b949e; }
+    .task-item, .result-item { border-color: #30363d; }
+    .task-meta, .result-meta { color: #8b949e; }
+    .bar { background: #30363d; }
   }
 </style>
 </head>
@@ -91,12 +99,13 @@
     </div>
   </div>
 
-  <div class="card" id="sniffCard" style="display:none;margin-top:10px">
-    <div class="row" style="padding-top:0">
-      <span class="muted">本页资源 <span id="sniffCount"></span></span>
-      <button id="sniffClear" title="清空本页候选">清空</button>
+  <div class="card task-card" id="taskCard">
+    <div class="task-head">
+      <span class="muted">任务 <span id="taskCount"></span></span>
+      <button id="taskRefresh">刷新</button>
     </div>
-    <div id="sniffList" style="margin-top:4px;max-height:200px;overflow:auto"></div>
+    <div id="taskList"></div>
+    <div id="recentList"></div>
   </div>
 
   <div class="actions">
