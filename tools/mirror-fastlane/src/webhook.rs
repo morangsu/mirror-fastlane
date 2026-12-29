@@ -69,6 +69,33 @@ fn allowed_final_url(url: &str, mirror_hosts: &[String]) -> bool {
         || mirror_hosts.iter().any(|m| m == &h)
 }
 
+/// 换源重试只允许 GitHub 官方链接作为 origin，避免被用来让镜像请求任意地址
+fn is_github_origin_url(url: &str) -> bool {
+    let u = url.trim();
+    if u.len() > 4096 || u.chars().any(|c| c.is_whitespace() || c.is_control()) { return false; }
+    u.starts_with("https://github.com/")
+        || u.starts_with("https://codeload.github.com/")
+        || u.starts_with("https://raw.githubusercontent.com/")
+}
+
+/// 解析请求里的 originUrl：显式传入时必须是 GitHub 官方链接；
+/// 旧版扩展没传时尝试从 finalUrl（可能是镜像前缀 + 官方原链）里还原。
+fn resolve_origin_url(final_url: &str, origin: &str) -> Result<String, &'static str> {
+    let o = origin.trim();
+    if !o.is_empty() {
+        if !is_github_origin_url(o) { return Err("originUrl must be a GitHub URL"); }
+        return Ok(o.to_string());
+    }
+    for marker in ["/https://github.com/", "/https://codeload.github.com/", "/https://raw.githubusercontent.com/"] {
+        if let Some(idx) = final_url.find(marker) {
+            let cand = &final_url[idx + 1..];
+            if is_github_origin_url(cand) { return Ok(cand.to_string()); }
+        }
+    }
+    if is_github_origin_url(final_url) { return Ok(final_url.to_string()); }
+    Ok(String::new())
+}
+
 fn header_of(head: &str, name: &str) -> Option<String> {
     head.lines()
         .find_map(|l| {
@@ -687,6 +714,10 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
     if !req.expected.is_empty() && (req.expected.len() != 64 || !req.expected.chars().all(|c| c.is_ascii_hexdigit())) {
         return json_err("400 Bad Request", "invalid expected hash", cors);
     }
+    let origin = match resolve_origin_url(url, &req.origin_url) {
+        Ok(o) => o,
+        Err(why) => return json_err("400 Bad Request", why, cors),
+    };
     let dl_dir = if cfg.download_dir.trim().is_empty() {
         ctx.download_dir.to_string_lossy().to_string()
     } else { cfg.download_dir.clone() };
@@ -745,7 +776,6 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
     {
         // 只有登记意图时短暂加锁，Gopeed 的 resolve / tasks 网络调用全程在锁外
         let mut store = ctx.lock_intents();
-        let origin = if req.origin_url.trim().is_empty() { url.to_string() } else { req.origin_url.trim().to_string() };
         let mirrors: Vec<String> = req.mirrors.iter()
             .map(|b| b.trim().trim_end_matches('/').to_string())
             .filter(|b| {
@@ -1014,7 +1044,8 @@ fn handle_results(ctx: &Context, query: &str, cors: &str) -> Vec<u8> {
 fn handle_tasks(ctx: &Context, cors: &str) -> Vec<u8> {
     let mut gopeed_ok = false;
     let mut tasks: Vec<serde_json::Value> = Vec::new();
-    if let Some((st, v)) = gopeed_api(ctx, "GET", "/api/v1/tasks", &[]) {
+    // 弹窗每 1.5s 轮询一次：Gopeed 离线时不能卡满 6s，否则任务中心会显得卡死
+    if let Some((st, v)) = gopeed_api_timeout(ctx, "GET", "/api/v1/tasks", &[], 1500) {
         if (200..300).contains(&st) && v.get("code").and_then(|c| c.as_i64()) == Some(0) {
             gopeed_ok = true;
             if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
@@ -1147,7 +1178,8 @@ fn mirror_base_of(url: &str) -> String {
 /// 新任务登记新 intent（task.id 变了），后续 Webhook 照常校验；旧 intent 被移除。
 fn retry_with_next_mirror(ctx: &Context, intent: &Intent, current_host: &str) -> bool {
     if intent.kind != "github" || intent.attempt >= MAX_MIRROR_RETRIES { return false; }
-    let origin = if intent.origin_url.trim().is_empty() { intent.url.clone() } else { intent.origin_url.trim().to_string() };
+    let origin = intent.origin_url.trim().to_string();
+    if !is_github_origin_url(&origin) { return false; }
     let current_base = mirror_base_of(&intent.url);
     let current_base_host = host_of(&current_base);
     let mut next_url = None;
@@ -1908,6 +1940,23 @@ mod tests {
         let st = call(test_ctx(&s), &format!(
             "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
         assert!(st.contains("\"tasks\""), "{}", st);
+    }
+
+    #[test]
+    fn dispatch_rejects_non_github_origin_url() {
+        let s = "s".repeat(32);
+        let body = r#"{"finalUrl":"https://ghfast.top/https://github.com/o/r/releases/download/v1/a.zip","originUrl":"https://evil.example/x","expected":"","name":"a.zip"}"#;
+        let req = format!(
+            "POST /dispatch HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\nContent-Length: {}\r\n\r\n{}",
+            s, body.len(), body);
+        let r = call(test_ctx(&s), &req);
+        assert!(r.starts_with("HTTP/1.1 400"), "{}", r);
+        assert!(r.contains("originUrl"), "{}", r);
+        assert_eq!(
+            resolve_origin_url("https://ghfast.top/https://github.com/o/r/releases/download/v1/a.zip", "").unwrap(),
+            "https://github.com/o/r/releases/download/v1/a.zip");
+        assert!(resolve_origin_url("https://ghfast.top/x", "https://evil.example/").is_err());
+        assert_eq!(resolve_origin_url("https://ghfast.top/x", "").unwrap(), "");
     }
 
     #[test]

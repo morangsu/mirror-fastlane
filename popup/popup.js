@@ -135,7 +135,9 @@ function renderTasks(data) {
     const empty = document.createElement('div');
     empty.className = 'muted';
     empty.style.fontSize = '11.5px';
-    empty.textContent = (data && data.ok === false) ? ('任务不可用：' + (data.reason || '本机服务未就绪')) : '暂无进行中的任务';
+    empty.textContent = (data && data.ok === false) ? ('任务不可用：' + (data.reason || '本机服务未就绪'))
+      : (data && data.gopeedOk === false) ? 'Gopeed 未连接'
+      : '暂无进行中的任务';
     taskList.appendChild(empty);
   }
   for (const t of active.slice(0, 6)) {

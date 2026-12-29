@@ -110,7 +110,14 @@
   /** 私有仓库：告诉后台给当前标签页加会话级 allow 规则，并返回 true（不改写/不接管） */
   function reportPrivate() {
     const isPrivate = detectPrivateRepo();
-    if (!info.privateProtection) return isPrivate;
+    if (!info.privateProtection) {
+      // 关闭保护后要主动撤掉之前可能加过的放行规则；否则同一标签页切到公开仓库仍会绕过改写
+      if (lastPrivate === true) {
+        lastPrivate = false;
+        try { ext.runtime.sendMessage({ type: 'private-repo', private: false }); } catch { /* ignore */ }
+      }
+      return false;
+    }
     if (isPrivate !== lastPrivate) {
       lastPrivate = isPrivate;
       try { ext.runtime.sendMessage({ type: 'private-repo', private: isPrivate }); } catch { /* ignore */ }
