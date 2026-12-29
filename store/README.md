@@ -8,10 +8,10 @@ Partner Center 左侧五个分页分别要填什么，对应的文件与文案�
 
 | 用途 | 文件 |
 |---|---|
-| Edge 上架包 | `packages\mirror-fastlane-edge-1.7.1.zip`（111,193 B，SHA-256 `bfae7cc3…`） |
-| Firefox 上架包 | `packages\mirror-fastlane-firefox-1.7.1.zip`（111,305 B，SHA-256 `9dbae44e…`） |
-| AMO 源码包 | `packages\mirror-fastlane-source-1.7.1.zip`（415,401 B，SHA-256 `4299e278…`） |
-| 本机服务（可选，Release 资产） | `packages\mirror-fastlane-service-1.7.1.exe`（1,129,984 B，SHA-256 `19e3f16c…`） |
+| Edge 上架包 | `packages\mirror-fastlane-edge-1.7.1.zip`（108,960 B，SHA-256 `d4ee7139…`） |
+| Firefox 上架包 | `packages\mirror-fastlane-firefox-1.7.1.zip`（109,073 B，SHA-256 `712ade68…`） |
+| AMO 源码包 | `packages\mirror-fastlane-source-1.7.1.zip`（415,157 B，SHA-256 `4f846311…`） |
+| 本机服务（可选，Release 资产） | `packages\mirror-fastlane-service-1.7.1.exe`（1,132,544 B，SHA-256 `97d1fcb0…`） |
 
 完整哈希、体积、文件数与打包时的 commit 见 `packages\build-info.json`（由 `npm run pack` 生成）。
 | 商店 Logo 300×300 | `logo-300.png` |
