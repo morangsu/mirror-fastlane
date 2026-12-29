@@ -46,7 +46,7 @@ pub fn dpapi_protect(plain: &str) -> Option<String> {
             &mut blob_out,
         )
     };
-    if ok == 0 { return None; }
+    if ok == 0 || blob_out.pbData.is_null() { return None; }
     let cipher = unsafe { std::slice::from_raw_parts(blob_out.pbData, blob_out.cbData as usize) };
     let b64 = base64::engine::general_purpose::STANDARD.encode(cipher);
     unsafe { LocalFree(blob_out.pbData as HANDLE); }
@@ -72,7 +72,7 @@ pub fn dpapi_unprotect(b64: &str) -> Option<String> {
             &mut blob_out,
         )
     };
-    if ok == 0 { return None; }
+    if ok == 0 || blob_out.pbData.is_null() { return None; }
     let plain = unsafe { std::slice::from_raw_parts(blob_out.pbData, blob_out.cbData as usize) };
     let s = String::from_utf8_lossy(plain).trim().to_string();
     unsafe { LocalFree(blob_out.pbData as HANDLE); }
@@ -206,9 +206,15 @@ pub fn http_request(
         }
         let mut avail = 0u32;
         if unsafe { WinHttpQueryDataAvailable(req, &mut avail) } == 0 || avail == 0 { break; }
-        let mut chunk = vec![0u8; avail as usize];
+        // 不信任服务端声明的可用字节数：单次最多读 64 KiB，避免恶意/异常大响应导致一次性大分配
+        let want = (avail as usize).min(64 * 1024);
+        if body.len() + want > MAX_BODY {
+            unsafe { WinHttpCloseHandle(req); WinHttpCloseHandle(connect); WinHttpCloseHandle(session); }
+            return None;
+        }
+        let mut chunk = vec![0u8; want];
         let mut read = 0u32;
-        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr() as *mut std::ffi::c_void, avail, &mut read) } == 0 || read == 0 {
+        if unsafe { WinHttpReadData(req, chunk.as_mut_ptr() as *mut std::ffi::c_void, want as u32, &mut read) } == 0 || read == 0 {
             break;
         }
         if body.len() + read as usize > MAX_BODY {

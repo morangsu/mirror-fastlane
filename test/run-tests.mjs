@@ -864,6 +864,18 @@ ok('清单：每条镜像带能力标签',
   Array.isArray(mirrorsDoc.mirrors) && mirrorsDoc.mirrors.length > 0 &&
   mirrorsDoc.mirrors.every(m => Array.isArray(m.capabilities) && m.capabilities.includes('release')) &&
   mirrorsDoc.mirrors.some(m => m.capabilities.includes('clone')));
+ok('后台：右键菜单限定 GitHub 页面并返回私有仓库规则支持状态',
+  bgSrc.includes("documentUrlPatterns: ['https://github.com/*']") &&
+  bgSrc.includes('ok: supported, supported') && !bgSrc.includes('clearAllPrivateRules'));
+ok('内容脚本：clone 选择器放宽且与 markLinks 解耦、私有仓库识别收窄',
+  contentSrcNew.includes('function wantsEnhance()') &&
+  contentSrcNew.includes('input[readonly][value*="github.com"]') &&
+  contentSrcNew.includes('visibility-label') && !contentSrcNew.includes('repo-visibility, .Label') &&
+  contentSrcNew.includes('privateUnsupportedWarned'));
+ok('core：已移除嗅探/全站接管死代码',
+  !('shouldTakeoverDownload' in MFL) && !('shouldTakeoverResponse' in MFL) &&
+  !('sniffTypeFromMime' in MFL) && !('classifySniffCandidate' in MFL) &&
+  typeof MFL.isPrivateHostLiteral === 'function' && typeof MFL.sanitizeDispatchHeaders === 'function');
 
 /* -------------------------------- 汇总 -------------------------------- */
 

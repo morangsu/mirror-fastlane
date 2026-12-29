@@ -411,6 +411,11 @@ fn reg_query_raw(root: HKEY, sub: &str, name: &str) -> Option<(u32, Vec<u8>)> {
             RegCloseKey(key);
             return None;
         }
+        // 注册表值理论上可被本地程序写得很大；设 1 MiB 上限，避免异常值导致大分配
+        if len as usize > 1024 * 1024 {
+            RegCloseKey(key);
+            return None;
+        }
         let mut buf = vec![0u8; len as usize + 2];
         let mut len2 = buf.len() as u32;
         let rc2 = RegQueryValueExW(

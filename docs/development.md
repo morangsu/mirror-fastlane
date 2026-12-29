@@ -23,7 +23,7 @@ node build.mjs          # 产出 dist/edge、dist/firefox、dist/debug（debug �
 
 ```bash
 npm test                       # 全套（build + 下面 10 组）
-node test/run-tests.mjs        # 纯逻辑 + 清单完整性 + 合规扫描 + 发布防呆（309 项）
+node test/run-tests.mjs        # 纯逻辑 + 清单完整性 + 合规扫描 + 发布防呆（312 项）
 node test/debug-log-test.mjs   # 调试日志并发写入与脱敏（4 项）
 node test/content-state-test.mjs # 内容脚本直连接管（20 项）
 node test/refresh-mirrors-test.mjs # 清单刷新脚本：精选保留 / 整段覆盖 / 空源拒绝（39 项）
@@ -33,11 +33,11 @@ node test/redirect-check.mjs   # 端到端：github 链接确实被 302 到镜�
 node test/dispatch-e2e.mjs     # 端到端：扩展直连 /dispatch 创建任务，不写 task.json（19 项）
 node test/run-ps-tests.mjs     # 脚本逻辑（95 项断言，自动找 pwsh / powershell）
 node test/verify-release-test.mjs # 发版体检自身的回归（9 项，纯临时目录）
-cargo test --offline --manifest-path tools/mirror-fastlane/Cargo.toml # Rust 单测（86 项）
+cargo test --offline --manifest-path tools/mirror-fastlane/Cargo.toml # Rust 单测（89 项）
 npx --yes web-ext lint --source-dir dist/firefox   # Firefox 上架前静态检查
 ```
 
-Node 侧合计 **569 项**（309 单测 + 4 日志 + 20 内容脚本 + 39 清单刷新 + 20 Node 监听 + 44 冒烟 + 10 改写 + 19 dispatch 端到端 + 95 hook + 9 体检回归），Rust 侧另有 86 项单测。
+Node 侧合计 **572 项**（312 单测 + 4 日志 + 20 内容脚本 + 39 清单刷新 + 20 Node 监听 + 44 冒烟 + 10 改写 + 19 dispatch 端到端 + 95 hook + 9 体检回归），Rust 侧另有 89 项单测。
 
 `test/run-ps-tests.mjs` 会自动找 `pwsh` 或 `powershell`，在临时目录里跑完全部用例：
 

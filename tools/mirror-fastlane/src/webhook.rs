@@ -317,6 +317,22 @@ fn gopeed_api(ctx: &Context, method: &str, path: &str, body: &[u8]) -> Option<(u
     gopeed_api_timeout(ctx, method, path, body, 6000)
 }
 
+/// 创建 Gopeed 任务：带 checksum 的 opts 失败时退回不带 checksum 的 opts（兼容不接受该字段的旧版/异常响应）
+fn gopeed_create_task(
+    ctx: &Context, rid: &str, opts_json: &str, plain_opts: &str,
+) -> Option<(u32, serde_json::Value)> {
+    let body = format!("{{\"rid\":{},\"opts\":{}}}",
+        serde_json::to_string(rid).unwrap_or_default(), opts_json);
+    let first = gopeed_api(ctx, "POST", "/api/v1/tasks", body.as_bytes());
+    let ok = matches!(&first, Some((st, v))
+        if (200..300).contains(st) && v.get("code").and_then(|c| c.as_i64()) == Some(0));
+    if ok || opts_json == plain_opts { return first; }
+    log(&ctx.log_file, "GOPEED create with checksum failed, retry without checksum");
+    let body2 = format!("{{\"rid\":{},\"opts\":{}}}",
+        serde_json::to_string(rid).unwrap_or_default(), plain_opts);
+    gopeed_api(ctx, "POST", "/api/v1/tasks", body2.as_bytes())
+}
+
 fn gopeed_probe_ok(ctx: &Context, timeout_ms: u32) -> bool {
     let ok = matches!(
         gopeed_api_timeout(ctx, "GET", "/api/v1/info", &[], timeout_ms),
@@ -758,9 +774,7 @@ fn handle_dispatch(ctx: &Context, raw: &str, cors: &str) -> Vec<u8> {
             .and_then(|f| f.get("name")).and_then(|n| n.as_str()).unwrap_or("").to_string()
     } else { req.name.clone() };
 
-    let task_body = format!("{{\"rid\":{},\"opts\":{}}}",
-        serde_json::to_string(&rid).unwrap_or_default(), task_opts);
-    let Some((st, cv)) = gopeed_api(ctx, "POST", "/api/v1/tasks", task_body.as_bytes()) else {
+    let Some((st, cv)) = gopeed_create_task(ctx, &rid, &task_opts, &opts) else {
         ctx.gopeed_api_ok.store(false, Ordering::Relaxed);
         return json_err("502 Bad Gateway", "gopeed create task failed", cors);
     };
@@ -1212,9 +1226,7 @@ fn retry_with_next_mirror(ctx: &Context, intent: &Intent, current_host: &str) ->
             "extra": { "checksum": { "algorithm": "sha256", "expected": expected_lower } },
         }).to_string()
     } else { opts.clone() };
-    let task_body = format!("{{\"rid\":{},\"opts\":{}}}",
-        serde_json::to_string(&rid).unwrap_or_default(), task_opts);
-    let Some((st2, cv)) = gopeed_api(ctx, "POST", "/api/v1/tasks", task_body.as_bytes()) else { return false; };
+    let Some((st2, cv)) = gopeed_create_task(ctx, &rid, &task_opts, &opts) else { return false; };
     if !(200..300).contains(&st2) || cv.get("code").and_then(|c| c.as_i64()) != Some(0) { return false; }
     let Some(new_id) = cv.get("data").and_then(|d| d.as_str()).map(|s| s.to_string()) else { return false; };
     let mut next = intent.clone();
@@ -1940,6 +1952,76 @@ mod tests {
         let st = call(test_ctx(&s), &format!(
             "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
         assert!(st.contains("\"tasks\""), "{}", st);
+    }
+
+    #[test]
+    fn gopeed_create_task_falls_back_without_checksum() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctx = test_ctx(&"s".repeat(32));
+        ctx.config.write().unwrap().gopeed_api_url = format!("http://127.0.0.1:{}", port);
+        let server = std::thread::spawn(move || {
+            let mut bodies = Vec::new();
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut tmp).unwrap_or(0);
+                    if n == 0 { break; }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let cl = head.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.eq_ignore_ascii_case("content-length") { v.trim().parse::<usize>().ok() } else { None }
+                        }).unwrap_or(0);
+                        while buf.len() < pos + 4 + cl {
+                            let n2 = stream.read(&mut tmp).unwrap_or(0);
+                            if n2 == 0 { break; }
+                            buf.extend_from_slice(&tmp[..n2]);
+                        }
+                        let body = String::from_utf8_lossy(&buf[pos + 4..pos + 4 + cl]).to_string();
+                        bodies.push(body);
+                        let resp_body = if i == 0 {
+                            r#"{"code":1000,"msg":"bad opts"}"#
+                        } else {
+                            r#"{"code":0,"data":"task-new"}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(), resp_body);
+                        let _ = stream.write_all(resp.as_bytes());
+                        break;
+                    }
+                }
+            }
+            bodies
+        });
+        let r = gopeed_create_task(
+            &ctx, "rid-1",
+            r#"{"path":"C:/x","extra":{"checksum":{"algorithm":"sha256","expected":"aa"}}}"#,
+            r#"{"path":"C:/x"}"#);
+        let bodies = server.join().unwrap();
+        let (st, v) = r.expect("fallback should succeed");
+        assert_eq!(st, 200);
+        assert_eq!(v.get("code").and_then(|c| c.as_i64()), Some(0));
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].contains("checksum"));
+        assert!(!bodies[1].contains("checksum"));
+    }
+
+    #[test]
+    fn tasks_endpoint_offline_reports_gopeed_false() {
+        let s = "s".repeat(32);
+        let ctx = test_ctx(&s);
+        ctx.config.write().unwrap().gopeed_api_url = "http://127.0.0.1:1".into();
+        let r = call(ctx, &format!(
+            "GET /tasks HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://abc\r\nX-MFL-Client: {}\r\n\r\n", s));
+        assert!(r.starts_with("HTTP/1.1 200"), "{}", r);
+        assert!(r.contains("\"ok\":true") && r.contains("\"gopeedOk\":false"), "{}", r);
     }
 
     #[test]

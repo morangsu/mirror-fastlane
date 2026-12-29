@@ -12,7 +12,7 @@
 
   const SEL_RELEASE = 'a[href*="/releases/download/"]';
   const SEL_ARCHIVE = 'a[href^="/archive/"], a[href*="codeload.github.com"]';
-  const SEL_CLONE_INPUT = 'input[type="text"][value*="github.com/"], input[aria-label*="Clone"], input[aria-label*="克隆"]';
+  const SEL_CLONE_INPUT = 'input[readonly][value*="github.com"], input[aria-label*="Clone"], input[aria-label*="克隆"], input[value*="github.com/"]';
   const MARK_ATTR = 'data-mfl-marked';
 
   let info = {
@@ -22,7 +22,6 @@
   };
   let started = false;
   let infoFlight = null;
-  let lastPrivate = null;
 
   /**
    * 向后台重取一次状态。info 原本只在页面加载时读一次：用户开着 GitHub 页面
@@ -97,14 +96,34 @@
 
   /* ------------------------------ 私有仓库识别 ------------------------------ */
 
+  let lastPrivate = null;
+  let privateUnsupportedWarned = false;
+
   function detectPrivateRepo() {
     try {
       const meta = document.querySelector('meta[name="octolytics-dimension-repository_public"]');
       if (meta) return String(meta.getAttribute('content') || '').toLowerCase() === 'false';
-      const label = document.querySelector('[data-testid="visibility-label"], .repo-visibility, .Label');
+      const vis = document.querySelector('meta[name="octolytics-dimension-repository_visibility"]');
+      if (vis) return /private/i.test(String(vis.getAttribute('content') || ''));
+      // 只认仓库头部专用的可见性标识，不再匹配通用 .Label（避免把普通标签误判成私有仓库）
+      const label = document.querySelector('[data-testid="visibility-label"], .repo-visibility');
       if (label && /private|私有/i.test(String(label.textContent || ''))) return true;
     } catch { /* ignore */ }
     return false;
+  }
+
+  function sendPrivateState(isPrivate) {
+    try {
+      const p = ext.runtime.sendMessage({ type: 'private-repo', private: isPrivate });
+      if (p && typeof p.then === 'function') {
+        p.then(r => {
+          if (isPrivate && r && r.supported === false && !privateUnsupportedWarned) {
+            privateUnsupportedWarned = true;
+            toast('当前浏览器不支持私有仓库放行规则，请先停用扩展再下载私有仓库', 'warn');
+          }
+        }).catch(() => {});
+      }
+    } catch { /* ignore */ }
   }
 
   /** 私有仓库：告诉后台给当前标签页加会话级 allow 规则，并返回 true（不改写/不接管） */
@@ -114,13 +133,13 @@
       // 关闭保护后要主动撤掉之前可能加过的放行规则；否则同一标签页切到公开仓库仍会绕过改写
       if (lastPrivate === true) {
         lastPrivate = false;
-        try { ext.runtime.sendMessage({ type: 'private-repo', private: false }); } catch { /* ignore */ }
+        sendPrivateState(false);
       }
       return false;
     }
     if (isPrivate !== lastPrivate) {
       lastPrivate = isPrivate;
-      try { ext.runtime.sendMessage({ type: 'private-repo', private: isPrivate }); } catch { /* ignore */ }
+      sendPrivateState(isPrivate);
       D.log('content', '私有仓库状态变化', { private: isPrivate });
     }
     return isPrivate;
@@ -168,12 +187,21 @@
     }
   }
 
+  function wantsEnhance() {
+    const pl = info.pageLinks || {};
+    return !!(info.active && (info.markLinks || pl.clone));
+  }
+
   function scan() {
     info.privateRepo = reportPrivate();
-    if (!info.active || !info.markLinks) return;
+    if (!info.active) return;
     if (info.privateRepo) { clearMarks(); clearCloneBoxes(); return; }
-    document.querySelectorAll(SEL_RELEASE).forEach(a => decorate(a, 'release'));
-    if (info.codeload) document.querySelectorAll(SEL_ARCHIVE).forEach(a => decorate(a, 'archive'));
+    if (info.markLinks) {
+      document.querySelectorAll(SEL_RELEASE).forEach(a => decorate(a, 'release'));
+      if (info.codeload) document.querySelectorAll(SEL_ARCHIVE).forEach(a => decorate(a, 'archive'));
+    } else {
+      clearMarks();
+    }
     decorateClone();
   }
 
@@ -244,9 +272,9 @@
     return false;
   }
   function startObserver() {
-    if (mo || !info.active || !info.markLinks) return;
+    if (mo || !wantsEnhance()) return;
     mo = new MutationObserver(muts => {
-      if (!started || !info.active || !info.markLinks) return;
+      if (!started || !wantsEnhance()) return;
       let hit = false;
       for (const m of muts) {
         if (m.type !== 'childList' || !m.addedNodes || !m.addedNodes.length) continue;
@@ -364,8 +392,8 @@
     started = true;
     info.privateRepo = reportPrivate();
 
-    // 停用或关掉"标记链接"时，把之前插的徽章收回去并停掉观察器
-    if (!info.active || !info.markLinks) {
+    // 停用或关掉全部页面增强时，把之前插的徽章收回去并停掉观察器
+    if (!info.active || !wantsEnhance()) {
       stopObserver();
       clearMarks();
       clearCloneBoxes();
@@ -394,7 +422,7 @@
         if (!changes.settings && !changes.clientSecret && !changes.directHost) return;
         D.log('content', '检测到设置变更，重新读取状态');
         refreshInfo(2000).then(() => {
-          if (info.active && info.markLinks) {
+          if (wantsEnhance()) {
             startObserver();
             scan();
           } else {

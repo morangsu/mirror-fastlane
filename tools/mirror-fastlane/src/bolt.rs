@@ -164,20 +164,24 @@ fn page_size_of(data: &[u8]) -> Result<u32, String> {
 
 fn page_slice<'a>(data: &'a [u8], page_size: u32, pgid: u64) -> Result<&'a [u8], String> {
     let ps = page_size as usize;
-    let off = pgid.checked_mul(ps as u64).ok_or_else(|| "页号溢出".to_string())? as usize;
-    if off + PAGE_HEADER > data.len() {
+    let off = pgid.checked_mul(ps as u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| "页号溢出".to_string())?;
+    let header_end = off.checked_add(PAGE_HEADER).ok_or_else(|| "页偏移溢出".to_string())?;
+    if header_end > data.len() {
         return Err(format!("页 {} 超出文件范围", pgid));
     }
-    let header = &data[off..off + PAGE_HEADER];
+    let header = &data[off..header_end];
     let flags = u16::from_le_bytes([header[8], header[9]]);
     let overflow = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
     let size = (overflow + 1)
         .checked_mul(ps)
         .ok_or_else(|| "页大小溢出".to_string())?;
-    if off + size > data.len() {
+    let end = off.checked_add(size).ok_or_else(|| "页范围溢出".to_string())?;
+    if end > data.len() {
         return Err(format!("页 {}（flags=0x{:x}）越界", pgid, flags));
     }
-    Ok(&data[off..off + size])
+    Ok(&data[off..end])
 }
 
 fn collect_bucket_entries(

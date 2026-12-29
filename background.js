@@ -1285,7 +1285,11 @@ async function createVerifyTask(rawUrl, name) {
   const base = chosen && MFL.normalizeBase(chosen.base);
   const finalUrl = base ? base + '/' + url : url;
   // 候选镜像列表供本机服务在 Gopeed 任务失败时自动换源重试（按健康分排序，最多 6 个）
-  const mirrorBases = (picked.ranked || [])
+  // archive 任务只发声明 archive 能力的镜像，避免重试到不支持的镜像浪费一次尝试
+  const retryPool = isArchive
+    ? picked.ranked.filter(m => MFL.mirrorSupports(m, 'archive'))
+    : picked.ranked;
+  const mirrorBases = (retryPool.length ? retryPool : picked.ranked)
     .map(m => MFL.normalizeBase(m.base))
     .filter(Boolean)
     .filter((b, i, arr) => arr.indexOf(b) === i)
@@ -1675,8 +1679,8 @@ const handlers = {
     const settings = await getSettings();
     const protect = !(settings.privateRepoProtection && settings.privateRepoProtection.enabled === false);
     const want = !!(msg && msg.private === true) && protect;
-    await setPrivateRepoRule(tabId, want);
-    return { ok: true, private: want };
+    const supported = await setPrivateRepoRule(tabId, want);
+    return { ok: supported, supported, private: want };
   },
 
   'tasks': async () => await fetchTasks(),
@@ -2137,23 +2141,21 @@ const privateRuleTabs = new Set();
 
 async function setPrivateRepoRule(tabId, on) {
   const dnr = ext.declarativeNetRequest;
-  if (!dnr || !dnr.updateSessionRules) return;
+  if (!dnr || !dnr.updateSessionRules) return false;
   const n = Number(tabId);
-  if (!Number.isInteger(n) || n < 0) return;
+  if (!Number.isInteger(n) || n < 0) return false;
   const id = MFL.privateRepoRuleId(n);
-  if (!id) return;
+  if (!id) return false;
   const add = on ? MFL.buildPrivateRepoAllowRule(n) : null;
   if (on) privateRuleTabs.add(n); else privateRuleTabs.delete(n);
   try {
     await dnr.updateSessionRules({ removeRuleIds: [id], addRules: add ? [add] : [] });
     dbg('private', on ? '已为标签页启用私有仓库放行规则' : '已移除私有仓库放行规则', { tabId: n });
+    return true;
   } catch (e) {
     dbg('private', '会话规则更新失败', String(e && e.message ? e.message : e));
+    return false;
   }
-}
-
-async function clearAllPrivateRules() {
-  for (const t of Array.from(privateRuleTabs)) await setPrivateRepoRule(t, false);
 }
 
 /* --------------------------------- 任务中心 -------------------------------- */
@@ -2239,8 +2241,8 @@ async function setupContextMenu(settings) {
   contextMenuWanted = want;
   await removeAllContextMenus();
   if (!want) return;
-  createMenu({ id: CTX_COPY_MIRROR, title: i18nText('ctxCopyMirror', '复制镜像链接（GitHub）'), contexts: ['link'] });
-  createMenu({ id: CTX_DOWNLOAD_GH, title: i18nText('ctxDownloadGh', '用镜像快车道下载（Gopeed）'), contexts: ['link'] });
+  createMenu({ id: CTX_COPY_MIRROR, title: i18nText('ctxCopyMirror', '复制镜像链接（GitHub）'), contexts: ['link'], documentUrlPatterns: ['https://github.com/*'] });
+  createMenu({ id: CTX_DOWNLOAD_GH, title: i18nText('ctxDownloadGh', '用镜像快车道下载（Gopeed）'), contexts: ['link'], documentUrlPatterns: ['https://github.com/*'] });
 }
 
 /** 给定 GitHub 下载链接，返回当前最佳镜像 URL（release / archive / raw 各走各的能力） */
