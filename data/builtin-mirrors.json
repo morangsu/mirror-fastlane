@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-29",
+  "updated": "2026-12-30",
   "note": "手工精选（无 auto 字段）永不删；其余条目整段由 git.mxg.pub 的当前 success 覆盖（auto:true），源撤下即消失。",
   "mirrors": [
     {
@@ -140,6 +140,11 @@
       ]
     },
     {
+      "name": "gitproxy.click",
+      "base": "https://gitproxy.click",
+      "auto": true
+    },
+    {
       "name": "fastgit.cc",
       "base": "https://fastgit.cc",
       "auto": true,
@@ -168,21 +173,11 @@
         "archive",
         "raw"
       ]
-    },
-    {
-      "name": "geekertao.top",
-      "base": "https://ghfile.geekertao.top",
-      "auto": true,
-      "capabilities": [
-        "release",
-        "archive",
-        "raw"
-      ]
     }
   ],
   "sig": {
     "alg": "ECDSA-P256-SHA256",
     "kid": "mfl-list-p256-2026-12",
-    "value": "WJefLgTLy36jNdq+8NfsO5UvExINeBdEB/ZD+oXYN3l3LbSWkXA3GU87TPrtvIrDSamRQBmMP8HGDD0YDmxeZA=="
+    "value": "UcZA0VUOEd2pHbBqZnIJe4D60SF+PQafNSS5oErmt66wKbTba/QgBwiuVGM/4e8xTnQXlSHbBeOEeChqO+0DZw=="
   }
 }
